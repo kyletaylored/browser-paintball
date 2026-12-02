@@ -1,0 +1,227 @@
+<h1>Netcode</h1>
+<p class="lede">
+  Making a game multiplayer is easy. Making it <em>fair</em>, so nobody can cheat and a shot that hits on your
+  screen hits for real, while still feeling instant at 150 ms of ping, is the hardest part of this whole project.
+  It comes down to five techniques, each fixing a problem the previous one leaves.
+</p>
+
+<h2>1. The server is the authority</h2>
+<p>
+  The first rule of multiplayer: <strong>never trust the client</strong>. If your browser could tell the server
+  “I hit player 7”, anyone could open the developer console and send that message a thousand times. So in Splat
+  Arena the browser only sends what the player <em>pressed</em>, and the server works out what happened:
+</p>
+<ul>
+  <li><strong>Movement:</strong> the browser sends its keys and aim as small fixed-length input frames. The server runs the same <code>stepMovement</code> from <code>shared/sim.ts</code> on them, so nobody can teleport or speed up.</li>
+  <li><strong>Paintballs:</strong> the browser says “I fired from here, in this direction”. The server checks the player is alive, the marker can fire that fast, and the ball starts near their own eyes, then flies its own copy of the ball.</li>
+  <li><strong>Hits:</strong> only the server's copy of the ball can eliminate anyone.</li>
+</ul>
+<p>
+  Even the input frames are checked. The server gives each player a <em>time budget</em> that fills at real-time
+  speed; each frame spends 1/120 s of it. A hacked client that sends frames faster than time passes simply runs out:
+</p>
+<pre data-lang="ts" data-file="server/index.ts">
+/** run one of a browser's input frames through the same movement code the browser predicted with */
+function applyInput(p: Player, f: unknown) {
+  if (!Array.isArray(f) || f.length !== 6 || !f.every(finite)) return; // never trust the shape either
+  const [seq, forward, right, flags, yaw, pitch] = f as number[];
+  if (seq <= p.lastSeq) return; // old or repeated
+  p.lastSeq = seq;
+  // More input than real time allows (a speed hack, or a burst after a stall): drop it. The browser
+  // gets corrected by the next ack.
+  if (p.budget < INPUT_DT * 0.5) return;
+  p.budget -= INPUT_DT;
+  // ... then stepMovement(p.body, input, INPUT_DT), exactly as the browser did
+}
+</pre>
+<p>
+  This fixes cheating but creates a new problem: if your browser waits for the server before moving you, every key
+  press takes a full round trip to do anything. At 100 ms of ping that feels like walking through syrup.
+</p>
+
+<h2>2. Client-side prediction</h2>
+<p>
+  The browser doesn't wait. Each fixed step it moves you straight away with the same <code>stepMovement</code>
+  the server will run, and remembers the input it used, numbered. When the server's reply arrives, an
+  <strong>ack</strong> that says “I've applied everything up to frame 1042, and that left you here”, the browser:
+</p>
+<ol>
+  <li>jumps to the server's position for frame 1042,</li>
+  <li>throws away the frames up to 1042,</li>
+  <li>replays every frame after 1042 on top of it.</li>
+</ol>
+<p>
+  Same code, same inputs, same starting point: normally the replay lands exactly where you already were, and
+  nothing visibly changes. When they disagree (a lost packet, or the server froze you because you were hit), you're
+  corrected, with small corrections smoothed over a few frames and big ones snapped.
+</p>
+<pre data-lang="ts" data-file="src/prediction.ts">
+reconcile(body: Body, seq: number, state: BodyState) {
+  // forget what the server has already applied
+  while (this.pending.length && this.pending[0].seq <= seq) this.pending.shift();
+  const bx = body.x, by = body.y, bz = body.z;
+  // rewind to the server's truth...
+  [body.x, body.y, body.z, body.vx, body.vy, body.vz, body.height] = state;
+  body.onGround = state[7] === 1;
+  // ...and replay what it hasn't seen yet
+  for (const f of this.pending) stepMovement(body, f.move, INPUT_DT);
+  const dx = bx - body.x, dy = by - body.y, dz = bz - body.z;
+  this.lastError = Math.hypot(dx, dy, dz);
+  return { dx, dy, dz, snap: this.lastError > SNAP_DISTANCE };
+}
+</pre>
+<div class="note gotcha">
+  <span class="tag">The bug that hides in here</span>
+  <p>
+    The input sent over the wire is rounded to save bytes (forward and right to steps of 1/127, angles to 32-bit
+    floats). If the browser predicted with the unrounded input and the server replayed the rounded one, they'd drift
+    apart a hair every step and you'd get constant tiny corrections. So the browser rounds its input with the same
+    <code>quantizeInput()</code> <em>before</em> using it. Rule: predict with exactly the bytes you send.
+  </p>
+</div>
+
+<h2>3. Interpolation for everyone else</h2>
+<p>
+  You can predict yourself because you know your own keys. You can't predict other players. The server sends
+  everyone's position 20 times a second, and drawing each one as it arrives makes people jump 50 ms at a time. The
+  fix is to draw other players slightly <strong>in the past</strong>, 100 ms behind, and blend between the two
+  snapshots on either side of that moment. There's almost always a snapshot ahead to blend toward, so motion is
+  smooth even if one arrives late.
+</p>
+<pre data-lang="ts" data-file="src/net.ts">
+/** where a remote player was at local time `at` (ms), blended between the two snapshots around it */
+export function sampleRemote(r: RemotePlayer, at: number): PlayerSnap | null {
+  const s = r.samples;
+  if (!s.length) return null;
+  if (at <= s[0].at) return s[0].s;
+  for (let i = s.length - 1; i >= 0; i--) {
+    if (s[i].at > at) continue;
+    const a = s[i], b = s[i + 1];
+    if (!b) return a.s; // ran out of snapshots: hold the last one
+    const k = (at - a.at) / (b.at - a.at);
+    const A = a.s, B = b.s;
+    if (Math.hypot(B.x - A.x, B.z - A.z) > 3) return k < 0.5 ? A : B; // a respawn: don't slide across the field
+    let dyaw = B.yaw - A.yaw;
+    dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw)); // turn the short way round
+    return { ...B, x: A.x + (B.x - A.x) * k, y: A.y + (B.y - A.y) * k, z: A.z + (B.z - A.z) * k,
+             yaw: A.yaw + dyaw * k, pitch: A.pitch + (B.pitch - A.pitch) * k };
+  }
+  return s[s.length - 1].s;
+}
+</pre>
+
+<figure class="demo" data-demo="interp">
+  <div class="head"><strong>Try it: snapshots vs. interpolation</strong><span>a player running a figure of eight</span></div>
+  <canvas width="760" height="300" aria-label="Three views of a moving player: the truth, raw snapshots, and interpolated"></canvas>
+  <div class="controls">
+    <label>Snapshots <input type="range" min="5" max="60" value="20" step="1" data-k="hz" /> <output data-o="hz">20 /s</output></label>
+    <label>Delay <input type="range" min="0" max="250" value="100" step="10" data-k="delay" /> <output data-o="delay">100 ms</output></label>
+    <label>Packet loss <input type="range" min="0" max="40" value="0" step="1" data-k="loss" /> <output data-o="loss">0%</output></label>
+  </div>
+  <div class="legend"><span><i style="background:#2ee6ff"></i>where they really are</span><span><i style="background:#ff3fa8"></i>latest snapshot</span><span><i style="background:#ffd23f"></i>interpolated, drawn in the past</span></div>
+  <figcaption>Turn the delay below one snapshot gap, or add loss, and the yellow dot starts to stall: it has nothing to blend toward. That's why the delay is two snapshot gaps (100 ms at 20 a second).</figcaption>
+</figure>
+
+<h2>4. Lag compensation</h2>
+<p>
+  Interpolation creates the next problem. You aim at another player as your screen shows them, and your screen
+  shows the past: half your round trip for the snapshot to reach you, plus the 100 ms of interpolation. By the time
+  your ball reaches the server, the target has moved on. Without help, you'd have to aim ahead of everyone by an
+  amount that changes with your ping.
+</p>
+<p>
+  So the server keeps a second of everyone's positions, and tests each of your paintballs against targets
+  <strong>where they were on your screen</strong>: your ping plus the interpolation delay ago. A shot that hits on
+  your screen hits on the server.
+</p>
+<pre data-lang="ts" data-file="server/index.ts">
+// A human aims at other players as their browser draws them: one snapshot trip old (half the round
+// trip) plus INTERP_DELAY of blending, and their shot reaches us another half trip later. So while
+// one of their balls flies, we test it against targets as they were (round trip + INTERP_DELAY) ago.
+// Bots see the live server state, so their balls aren't rewound.
+function rewindFor(p: Player): number {
+  if (!LAG_COMPENSATION || p.bot || !p.ping) return 0;
+  return Math.min(MAX_REWIND, p.ping / 1000 + INTERP_DELAY);
+}
+
+// in stepBalls, for each target:
+const pose = b.rewind ? poseAt(p, tNow - b.rewind) : poseAt(p, Infinity);
+const s = segmentHitsPlayer(x0, y0, z0, b.x, b.y, b.z, pose.x, pose.y, pose.z, pose.height, pose.yaw, pose.prone);
+</pre>
+<div class="note why">
+  <span class="tag">The trade-off, and the 300 ms cap</span>
+  <p>
+    Lag compensation favours the shooter. The person being shot sometimes gets hit just after ducking behind
+    cover, because on the shooter's screen they hadn't yet. Every shooter makes this trade. Capping the rewind at
+    300 ms stops a player with a terrible connection from hitting people who've been behind a bunker for ages.
+  </p>
+</div>
+
+<h2>5. Bytes and packets</h2>
+<h3>A binary wire format</h3>
+<p>
+  JSON is lovely to debug and wasteful to send 20 times a second. The four messages that go out constantly
+  (snapshots, acks, paintballs, input frames) are packed into binary with a <code>DataView</code>; everything else
+  (joining, names, eliminations) stays JSON so it's readable in the network tab. Positions go as whole centimetres in
+  16-bit integers (±327 m, plenty for a 90 m field), and yaw as a 16-bit fraction of a full turn.
+</p>
+<pre data-lang="ts" data-file="shared/codec.ts">
+// one player in a snapshot: 13 bytes instead of ~120 as JSON
+v.setUint16(o, p.id, true);
+v.setUint8(o + 2, (p.team === 1 ? 1 : 0) | (p.c ? 2 : 0) | (p.alive ? 4 : 0) | (p.pr ? 8 : 0)); // 4 flags, 1 byte
+v.setInt16(o + 3, cm(p.x), true);
+v.setInt16(o + 5, cm(p.y), true);
+v.setInt16(o + 7, cm(p.z), true);
+v.setUint16(o + 9, Math.round(wrapYaw(p.yaw) * YAW_SCALE) & 0xffff, true);
+v.setInt16(o + 11, clampInt(p.pitch * PITCH_SCALE, -32767, 32767), true);
+</pre>
+<p>
+  In a 6-on-6 match that's about 5 KB/s down and 2 KB/s up per player, against about 32 and 5.5 as JSON. A round-trip
+  test (<code>npm run test:codec</code>) encodes and decodes every message type and checks nothing was lost beyond
+  the intended rounding.
+</p>
+
+<h3>TCP's head-of-line problem, and a data channel</h3>
+<p>
+  WebSockets run over TCP, which delivers everything, in order. That sounds good until a packet is lost: TCP
+  holds back <em>every later packet</em> until the lost one has been resent, about a round trip later. For a game,
+  that's a freeze followed by a burst of stale positions. A snapshot that's 100 ms late is worse than one that never
+  arrives, because a newer one is already on its way.
+</p>
+<p>
+  Browsers can't open raw UDP sockets, but they can open a <strong>WebRTC data channel</strong>, which can be set to
+  <em>unordered and never resent</em>, which is UDP in practice. The server uses <code>node-datachannel</code> to be
+  the other end of that channel directly (no peer-to-peer, no relay). Snapshots, acks and input go over it;
+  everything else stays on the WebSocket, which also carries the WebRTC handshake. If UDP is blocked, the game
+  carries on over the WebSocket.
+</p>
+<p>
+  A lost input packet would lose input, so each data channel packet repeats the last 12 input frames (15 bytes
+  each). Lose one packet and the next one carries everything it had.
+</p>
+
+<div class="note try">
+  <span class="tag">Feel it yourself</span>
+  <p>
+    Run the game locally with <code>?lag=150&amp;loss=2&amp;net</code> on the address. It fakes 150 ms of round trip
+    and 2% packet loss, and shows an overlay with snapshot gaps and correction counts. Add <code>&amp;rtc=0</code>
+    to force the WebSocket and watch the freezes appear. <code>?hitboxes</code> shows where the server tested each
+    hit after rewinding.
+  </p>
+</div>
+
+<h2>Testing netcode without humans</h2>
+<p>
+  The server tests (<code>npm run test:server</code>) start real servers and connect fake players over real
+  WebSockets. One of them is a shooter with 150 ms of fake lag who shoots at a target walking across in front of
+  them, aiming where their delayed, interpolated view shows it. With lag compensation the shot hits; with
+  <code>LAG_COMPENSATION=0</code> the same shot misses. That one test proves the whole chain works.
+  <code>npm run measure:net</code> plays a fake player through a grid of lag and loss settings and prints a table.
+</p>
+
+<h2>Further reading</h2>
+<ul>
+  <li>Gabriel Gambetta, “Fast-Paced Multiplayer” (four short articles with live demos): the clearest explanation of prediction, reconciliation, interpolation and lag compensation.</li>
+  <li>Valve's developer wiki, “Source Multiplayer Networking”: where many of these ideas were first written up for a shipped game.</li>
+  <li>Glenn Fiedler, “Networked Physics” and “UDP vs. TCP” on gafferongames.com.</li>
+</ul>

@@ -1,0 +1,236 @@
+<h1>Physics without an engine</h1>
+<p class="lede">
+  Splat Arena doesn't use a physics library. Players, paintballs and bunkers are simple enough that a few hundred
+  lines of maths cover them, and writing it by hand buys the one property multiplayer needs most: the browser and
+  the server compute exactly the same thing.
+</p>
+
+<h2>Why not a physics engine?</h2>
+<p>
+  Engines like Rapier, Cannon or Ammo are built for piles of boxes knocking each other over. A paintball game
+  needs much less: a player who walks and doesn't go through walls, and small fast balls that fly, drop and break.
+  It also needs something engines don't promise: <strong>determinism</strong>. If your browser and the server
+  disagree by a millimetre about where a ball went, one of them says “hit” and the other says “miss”. Hand-written
+  maths in <code>shared/sim.ts</code>, stepped at the same fixed rate on both sides, agrees every time.
+</p>
+
+<h2>Moving a player</h2>
+<p>
+  The player is an upright <strong>capsule</strong>: a cylinder with rounded ends, 0.32 m in radius and 1.8 m tall
+  (1.15 m crouched, 0.55 m lying down). Movement is three small ideas in a row:
+</p>
+<ol>
+  <li><strong>Turn keys into a wish.</strong> Forward and right become a direction on the ground, rotated by where you're looking, and scaled to your speed (walk 5.2 m/s, sprint 7.6, crouch 2.6, crawl 1.1).</li>
+  <li><strong>Ease toward the wish.</strong> Velocity doesn't jump to the target, it closes a share of the gap each step. On the ground that share is large (snappy); in the air it's small (you can barely steer a jump).</li>
+  <li><strong>Move, then fix.</strong> Add gravity, move by the velocity, find the ground under you, and push yourself back out of any bunker you ended up inside.</li>
+</ol>
+<pre data-lang="ts" data-file="shared/sim.ts">
+export function stepMovement(b: Body, inp: MoveInput, dt: number): void {
+  // yaw 0 looks down -z. forward = (-sin, -cos), right = (cos, -sin)
+  const s = Math.sin(inp.yaw);
+  const c = Math.cos(inp.yaw);
+  let wx = -s * inp.forward + c * inp.right;
+  let wz = -c * inp.forward - s * inp.right;
+  const len = Math.hypot(wx, wz);
+  if (len > 1) { wx /= len; wz /= len; } // diagonals are no faster than straight
+  const speed = inp.prone ? PRONE_SPEED : inp.crouch ? CROUCH_SPEED : inp.sprint ? SPRINT_SPEED : WALK_SPEED;
+  wx *= speed;
+  wz *= speed;
+
+  // ease toward the wished-for velocity: quickly on the ground, slowly in the air
+  const k = Math.min(1, (b.onGround ? 14 : 2.5) * dt);
+  b.vx += (wx - b.vx) * k;
+  b.vz += (wz - b.vz) * k;
+
+  if (inp.jump && b.onGround && !inp.crouch && !inp.prone) {
+    b.vy = JUMP_SPEED;
+    b.onGround = false;
+  }
+
+  const prevY = b.y;
+  b.vy -= PLAYER_GRAVITY * dt;
+  b.x += b.vx * dt;
+  b.y += b.vy * dt;
+  b.z += b.vz * dt;
+
+  const ground = groundHeightAt(b.x, b.z, prevY); // the grass, or the top of a low bunker
+  if (b.y <= ground) { b.y = ground; b.vy = 0; b.onGround = true; }
+  else b.onGround = false;
+
+  pushOutOfBunkers(b);
+}
+</pre>
+<div class="note why">
+  <span class="tag">Why player gravity is 18, not 9.81</span>
+  <p>
+    Real gravity makes a jump feel floaty in a game: you hang in the air too long. Most shooters use roughly double.
+    The paintballs use the real 9.81, because their arc is something you learn to aim with.
+  </p>
+</div>
+
+<h3>Pushing out of bunkers</h3>
+<p>
+  After moving, the capsule may overlap a bunker. For each nearby shape, find the closest point on its footprint
+  to the player's centre; if that's closer than the player's radius, push the player out along the line between
+  them and cancel any velocity heading into the wall. Keeping the velocity <em>along</em> the wall is what lets you
+  slide along cover instead of sticking to it.
+</p>
+<pre data-lang="ts" data-file="shared/sim.ts">
+// (the end of the push-out for one shape: n is the direction out of it, depth how far in we were)
+p.x += nx * depth;
+p.z += nz * depth;
+const vn = p.vx * nx + p.vz * nz; // how fast we're moving into the wall
+if (vn < 0) {
+  p.vx -= vn * nx; // remove only that part: sliding along the wall is fine
+  p.vz -= vn * nz;
+}
+</pre>
+<p>
+  The field has a handful of shape kinds: upright boxes, cylinders (“cans”), upright prisms over any convex outline
+  (triangles, diamonds, boulders), logs lying on their side, tapering shapes like pyramids, walls with a shaped top
+  line, and spheres for the moon's planets. Each kind needs two functions: “closest point on my footprint” for
+  players, and “where does a line segment first touch me” for paintballs.
+</p>
+
+<h2>Flying a paintball</h2>
+<p>
+  A paintball is a 17 mm ball fired at about 85 m/s (280 feet per second, the usual limit at real fields). Two
+  forces act on it: gravity pulls it down, and air drag slows it, a lot, because it's light. Each step:
+</p>
+<pre data-lang="ts" data-file="shared/sim.ts">
+export function advanceBall(b: Ball, dt: number): void {
+  b.vy -= GRAVITY * dt;                       // gravity first...
+  const k = Math.max(0, 1 - BALL_DRAG * dt);  // ...then drag takes a share of the speed
+  b.vx *= k;
+  b.vy *= k;
+  b.vz *= k;
+  b.x += b.vx * dt;                           // ...then move with the new velocity
+  b.y += b.vy * dt;
+  b.z += b.vz * dt;
+  b.age += dt;
+}
+</pre>
+<p>
+  This is <strong>semi-implicit Euler</strong> integration: update velocity first, then position with the
+  <em>new</em> velocity. It's one line different from the naive version and much more stable. Drag here is linear
+  (proportional to speed), which isn't exactly how air works, but it has a tidy closed form, so the bots can
+  solve “how long will my ball take to get there, and how far will it drop?” without simulating it:
+</p>
+<pre data-lang="ts" data-file="shared/sim.ts">
+/** about how long a ball takes to cover `dist` metres (drag slows it down) */
+export function ballFlightTime(dist: number): number {
+  const left = 1 - (dist * BALL_DRAG) / BALL_SPEED;
+  return left <= 0 ? BALL_LIFETIME : Math.min(BALL_LIFETIME, -Math.log(left) / BALL_DRAG);
+}
+
+/** about how far a ball fired flat has dropped after t seconds (gravity, with drag) */
+export function ballDrop(t: number): number {
+  const k = BALL_DRAG;
+  return (GRAVITY / k) * t - (GRAVITY / (k * k)) * (1 - Math.exp(-k * t));
+}
+</pre>
+
+<figure class="demo" data-demo="drag">
+  <div class="head"><strong>Try it: paintball flight</strong><span>side view, metres</span></div>
+  <canvas width="760" height="300" aria-label="Paintball trajectory with and without drag"></canvas>
+  <div class="controls">
+    <label>Angle <input type="range" min="-2" max="25" value="1.5" step="0.5" data-k="angle" /> <output data-o="angle">1.5°</output></label>
+    <label>Drag <input type="range" min="0" max="1.2" value="0.35" step="0.05" data-k="drag" /> <output data-o="drag">0.35</output></label>
+    <label>Speed <input type="range" min="50" max="110" value="85.3" step="0.5" data-k="speed" /> <output data-o="speed">85 m/s</output></label>
+  </div>
+  <div class="legend"><span><i style="background:#ffd23f"></i>with drag (the game)</span><span><i style="background:#2ee6ff"></i>no air at all</span><span><i style="background:#ff3fa8"></i>a player, 1.8 m tall</span></div>
+  <figcaption>The same <code>advanceBall</code> as above, at 120 steps a second. The field is about 50 m long: notice how much higher you have to aim to reach the far end once drag is on.</figcaption>
+</figure>
+
+<h2>Hitting things without tunnelling</h2>
+<p>
+  At 85 m/s a ball moves 0.7 m per step, far more than its own size. Testing “is the ball inside a player
+  <em>now</em>?” would let it skip clean through someone between two steps (<em>tunnelling</em>). Instead, every
+  step tests the <strong>segment</strong> from where the ball was to where it is now:
+</p>
+<ul>
+  <li><code>traceWorld(x0, y0, z0, x1, y1, z1)</code> returns the first point along the segment that touches the ground or any bunker, with the surface normal there.</li>
+  <li><code>segmentHitsPlayer(…)</code> treats the player as a capsule (or, lying down, a capsule along the ground) and returns how far along the segment the ball first comes within reach of it.</li>
+  <li>Whichever is first wins. A ball can't hit you through a bunker, because the bunker is earlier on the segment.</li>
+</ul>
+
+<h2>Dice that every machine rolls the same</h2>
+<p>
+  Glancing shots bounce off bunkers, and now and then off players. Real paint is like that, and it makes the game
+  more interesting. But “bounce or break?” is random, and if the server and your browser roll different dice,
+  you'd see a ball bounce that the server says broke.
+</p>
+<p>
+  The trick: every ball carries its own little random-number generator, <strong>seeded from the point it was
+  fired from</strong>. The shooter, the server and everyone who's told about the ball all know that point, so
+  they all start from the same seed, and every roll afterwards comes out the same, without ever sending a random
+  number over the network.
+</p>
+<pre data-lang="ts" data-file="shared/sim.ts">
+/**
+ * Where a ball's random numbers start: a hash of the point it was fired from, rounded to float32
+ * the way the wire sends it. The shooter, the server and everyone who gets the 'ball' message all
+ * know that point, so they all roll the same bounces without anyone sending a seed.
+ */
+export function ballSeed(o: readonly number[]): number {
+  f32[0] = o[0]; f32[1] = o[1]; f32[2] = o[2];
+  let h = 0x811c9dc5;                     // FNV-style mixing of the three floats' bits
+  for (let i = 0; i < 3; i++) {
+    h = Math.imul(h ^ u32[i], 0x01000193);
+    h ^= h >>> 15;
+    h = Math.imul(h, 0x2c1b3c6d);
+  }
+  return h >>> 0;
+}
+
+/** the ball's next random number in [0, 1) (mulberry32) */
+function roll(b: Ball): number {
+  let t = (b.seed = (b.seed + 0x6d2b79f5) | 0);
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+</pre>
+<div class="note gotcha">
+  <span class="tag">The float32 detail</span>
+  <p>
+    The firing point travels over the network as 32-bit floats, but JavaScript numbers are 64-bit. If the shooter
+    hashed the 64-bit value and the server hashed the 32-bit one, they'd get different seeds. Writing the point into a
+    <code>Float32Array</code> first rounds it the same way the wire does, so both hash identical bits. The same trick
+    gives each shot a slightly different speed (±2%, like a real marker) with no extra data sent.
+  </p>
+</div>
+
+<h3>Bounce or break?</h3>
+<p>
+  How square-on the ball hits decides the odds. <code>cos</code> is 1 for a ball hitting a wall straight on and 0
+  for one skimming along it. Only a hit shallower than about 30° to the surface can bounce, and the shallower it is,
+  the likelier; anything squarer always breaks. The ground always breaks paint.
+</p>
+<pre data-lang="ts" data-file="shared/sim.ts">
+export function bounceChance(cos: number): number {
+  return clamp01((0.5 - cos) / 0.38) * 0.9;
+}
+
+// on a bounce: keep 72% of the speed along the surface, 30% of the speed into it (reversed)
+b.vx = tx * BOUNCE_FRICTION - nx * vn * BOUNCE_RESTITUTION;
+b.vy = ty * BOUNCE_FRICTION - ny * vn * BOUNCE_RESTITUTION;
+b.vz = tz * BOUNCE_FRICTION - nz * vn * BOUNCE_RESTITUTION;
+</pre>
+
+<figure class="demo" data-demo="bounce">
+  <div class="head"><strong>Try it: the bounce odds</strong><span>angle between the ball's path and the surface</span></div>
+  <canvas width="760" height="260" aria-label="Chart of bounce chance against hit angle"></canvas>
+  <div class="controls">
+    <label>Hit angle <input type="range" min="1" max="90" value="20" step="1" data-k="angle" /> <output data-o="angle">20°</output></label>
+  </div>
+  <figcaption>Left: the chance of a bounce at each angle (bunkers in yellow, players in pink). Right: the ball's path in and out at the angle you pick.</figcaption>
+</figure>
+
+<h2>What to take away</h2>
+<ul>
+  <li>For a game with simple shapes, collision by hand is shorter than a library and fully under your control.</li>
+  <li>Always integrate with a fixed step, and sweep fast objects along their path.</li>
+  <li>If randomness affects the outcome in multiplayer, seed it from something every machine already knows.</li>
+  <li>Keep this code free of rendering so the server, the bots and the tests can all run it.</li>
+</ul>

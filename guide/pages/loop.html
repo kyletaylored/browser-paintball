@@ -1,0 +1,157 @@
+<h1>The game loop</h1>
+<p class="lede">
+  Every game is a loop: read input, update the world, draw it, repeat. The interesting question is how much time
+  each update covers. Splat Arena's answer, a fixed 120 Hz step, is the foundation everything else stands on.
+</p>
+
+<h2>Frames are not all the same length</h2>
+<p>
+  The browser calls you back with <code>requestAnimationFrame</code> once per screen refresh: about every 16.7 ms on
+  a 60 Hz laptop, 4.2 ms on a 240 Hz monitor, and whenever it gets round to it on a busy phone. The obvious loop
+  moves everything by however long the last frame took:
+</p>
+<pre data-lang="ts">
+// the obvious version: one update per frame, as long as the frame was
+function frame(now: number) {
+  const dt = (now - last) / 1000;
+  last = now;
+  ball.vy -= GRAVITY * dt;
+  ball.y += ball.vy * dt;
+  draw();
+  requestAnimationFrame(frame);
+}
+</pre>
+<p>
+  This looks fine and is subtly wrong. Each update assumes the velocity stayed the same for the whole frame, which
+  it didn't (gravity was pulling the whole time). The error depends on <code>dt</code>, so <strong>a paintball fired
+  on a 60 Hz screen lands somewhere different from one fired on a 144 Hz screen.</strong> In a single-player game
+  that's a feel problem. In a multiplayer game where the server has to agree with your browser about where a ball
+  went, it's a correctness bug.
+</p>
+
+<figure class="demo" data-demo="timestep">
+  <div class="head"><strong>Try it: frame rate vs. where the ball lands</strong><span>a ball thrown at 30 m/s, 30° up</span></div>
+  <canvas width="760" height="300" aria-label="Trajectories of the same throw simulated at different frame rates"></canvas>
+  <div class="controls">
+    <label>Frame rate <input type="range" min="10" max="240" value="30" step="1" data-k="fps" /> <output data-o="fps">30 fps</output></label>
+    <label><input type="checkbox" data-k="fixed" /> Fixed 120 Hz step</label>
+  </div>
+  <div class="legend"><span><i style="background:#ffd23f"></i>this frame rate</span><span><i style="background:#2ee6ff"></i>the exact answer</span></div>
+  <figcaption>Drag the frame rate down: the variable-step ball lands short or long. Tick “Fixed 120 Hz step” and every frame rate lands in the same place.</figcaption>
+  <noscript><p>This demo needs JavaScript.</p></noscript>
+</figure>
+
+<h2>The fix: a fixed step and an accumulator</h2>
+<p>
+  Decouple simulation time from frame time. Pick one step length (here 1/120 s), and each frame run as many whole
+  steps as fit in the time that has passed. Leftover time carries over to the next frame in an
+  <em>accumulator</em>. Now the physics always sees the same <code>dt</code>, on every machine, so the same inputs
+  always give the same result.
+</p>
+<pre data-lang="ts" data-file="src/main.ts">
+const STEP = INPUT_DT; // 1/120 s: the server replays our movement in steps of exactly this
+
+function frame(now: number) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+
+  input.poll(dt);
+  // ... look around, update other players, camera ...
+
+  acc += dt;
+  let steps = 0;
+  while (acc >= STEP && steps < 12) {
+    const move = player.sample(input.active && !frozen ? input : null);
+    if (online) prediction.record(move, player.pitch); // remember it for the server (see Netcode)
+    player.apply(STEP);
+    // the same step the server flies balls in, so they take the same path and bounce the same way
+    balls.update(STEP, targets, ballEvents, player.eye(ear));
+    acc -= STEP;
+    steps++;
+  }
+  if (steps === 12) acc = 0; // way behind (tab was hidden): drop the backlog instead of spiralling
+
+  // ... fire, sound, HUD, then draw the frame once ...
+}
+</pre>
+<p>Three details in there are worth stealing for any game:</p>
+<ul>
+  <li>
+    <strong><code>Math.min(0.1, …)</code></strong> caps one frame at 100 ms. Switch tabs and come back, and the
+    browser hands you a frame that's several seconds long. Without the cap the game would try to catch up on all of it.
+  </li>
+  <li>
+    <strong><code>steps &lt; 12</code></strong> guards against the <em>spiral of death</em>: if one step takes longer to
+    compute than the time it simulates, every frame falls further behind and runs even more steps. Twelve steps is
+    100 ms of game time; past that, the loop gives up and drops the backlog.
+  </li>
+  <li>
+    <strong>Input is sampled per step, not per frame</strong>, and each step's input is recorded with a sequence
+    number. That's what lets the server replay your exact movement later.
+  </li>
+</ul>
+
+<div class="note why">
+  <span class="tag">Why 120 Hz and not 60?</span>
+  <p>
+    A paintball moves at about 85 m/s. At 60 steps a second it jumps 1.4 m per step, and at 120 about 0.7 m. The
+    collision code sweeps the whole segment between steps so nothing is ever skipped, but smaller steps make the
+    drag and gravity curve more accurate and let player movement feel crisp on high-refresh screens. Movement is
+    cheap, so 120 costs almost nothing.
+  </p>
+</div>
+
+<h2>What runs at which rate</h2>
+<table>
+  <thead><tr><th>What</th><th>Rate</th><th>Where</th></tr></thead>
+  <tbody>
+    <tr><td>Drawing a frame</td><td>whatever the screen does</td><td>browser</td></tr>
+    <tr><td>Your movement and every paintball</td><td>120 steps a second, fixed</td><td>browser <em>and</em> server</td></tr>
+    <tr><td>Server tick (bots, match rules, input budget)</td><td>60 a second</td><td>server</td></tr>
+    <tr><td>Snapshots of everyone's position</td><td>20 a second</td><td>server → browsers</td></tr>
+    <tr><td>Your input frames</td><td>sent in batches about 60 times a second</td><td>browser → server</td></tr>
+  </tbody>
+</table>
+<p>
+  The server runs its own fixed-step loop for paintballs in the same way. Its 60 Hz timer is uneven too (timers in
+  Node are no more exact than the browser's), so it accumulates real time and flies balls in whole
+  <code>BALL_DT</code> steps:
+</p>
+<pre data-lang="ts" data-file="server/index.ts">
+function tick(dt: number) {
+  for (const p of players.values()) if (!p.bot) p.budget = Math.min(MAX_INPUT_BACKLOG, p.budget + dt);
+  updateBots(dt);
+  recordHistory(now()); // for lag compensation
+  // balls fly in the same fixed steps as in the browsers (shared/sim.ts), so they take the same path
+  ballTime += dt;
+  while (ballTime >= BALL_DT) {
+    stepBalls(BALL_DT);
+    ballTime -= BALL_DT;
+  }
+  updateMatch();
+}
+
+let last = now();
+setInterval(() => {
+  const t = now();
+  tick(Math.min(0.1, t - last));
+  last = t;
+}, 1000 / SERVER_TICK_HZ);
+setInterval(snapshot, 1000 / SNAPSHOT_HZ);
+</pre>
+
+<div class="note gotcha">
+  <span class="tag">Watch out: rendering between steps</span>
+  <p>
+    With a fixed step, the leftover time in the accumulator means the world you draw can be up to one step (8 ms)
+    behind real time. Many engines interpolate between the last two physics states to hide that. At 120 Hz the
+    difference is too small to see, so Splat Arena skips it. At 30 or 60 Hz physics you'd want it.
+  </p>
+</div>
+
+<h2>Further reading</h2>
+<ul>
+  <li>Glenn Fiedler, “Fix Your Timestep!”, the classic article this pattern is usually learned from.</li>
+  <li>Robert Nystrom, <em>Game Programming Patterns</em>, the “Game Loop” chapter (free online).</li>
+</ul>

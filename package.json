@@ -27,7 +27,8 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build && npm run build:server",
     "build:server": "vite build --ssr server/index.ts --outDir dist-server --emptyOutDir",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "guide": "tsx scripts/build-guide.ts"
   },
   "dependencies": {
     "node-datachannel": "0.33.6",

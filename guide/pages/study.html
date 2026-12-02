@@ -1,0 +1,118 @@
+<h1>Learning from other games</h1>
+<p class="lede">
+  A web game ships to your browser, so a lot about how it's built is visible with the developer tools you already
+  have. Knowing where to look is a fast way to learn. Knowing where to stop matters just as much.
+</p>
+
+<h2>Read the rules first</h2>
+<p>
+  Before you open the tools on someone else's game, read its terms. Many games' terms of service or licence
+  agreements forbid reverse engineering, decompiling or extracting their assets, and agreeing to them (often a
+  checkbox before you can play) makes that a promise. Even where nothing forbids looking, a few lines are worth
+  holding to:
+</p>
+<ul>
+  <li><strong>Look, don't lift.</strong> Learn the technique, then write your own. Don't copy code, models, textures, sounds, names or a look into your project.</li>
+  <li><strong>Stay a normal visitor.</strong> Only look at what the page sends you anyway. Don't hammer their servers, probe their APIs, or touch other players' data.</li>
+  <li><strong>Never use it to cheat.</strong> Reading a game's network messages to gain an edge, or to tamper with a match, harms real players. In this project's own terms: if it would beat the server-side checks in the <a href="netcode.html">Netcode</a> chapter, don't.</li>
+  <li><strong>Keep your own project clean.</strong> Splat Arena's rule is that nothing in the repository names or imitates a real paintball brand, product or game. Notes you take while studying another game stay out of the repo.</li>
+</ul>
+
+<h2>What the developer tools show you</h2>
+<p>Open the tools with F12 (or Cmd+Option+I on a Mac), then load the page. Things to look at, in order of how much they teach:</p>
+
+<h3>The Network tab</h3>
+<p>
+  Reload with the Network tab open and you'll see every file the game loads. Filter by type, and sort by size. File
+  names alone tell you a lot:
+</p>
+<table>
+  <thead><tr><th>You see</th><th>It probably means</th></tr></thead>
+  <tbody>
+    <tr><td><code>index-3fa9c2.js</code>, <code>vendor-three-…js</code></td><td>A bundler (Vite, webpack, Rollup) with content-hashed names and the 3D library split into its own chunk so it caches separately.</td></tr>
+    <tr><td><code>.glb</code> / <code>.gltf</code></td><td>glTF models. Often one file per piece of gear, which tells you how they assemble characters.</td></tr>
+    <tr><td><code>.json</code> next to models, named like <code>run_loop</code>, <code>reload_start</code></td><td>Animation clips stored as data, often split into start / loop / end pieces.</td></tr>
+    <tr><td><code>.wasm</code>, <code>draco</code>, <code>basis</code>, <code>ktx2</code></td><td>Compressed meshes or GPU textures, decoded in the browser.</td></tr>
+    <tr><td><code>.woff2</code></td><td>Web fonts for the interface.</td></tr>
+    <tr><td>a <code>version.json</code> fetched now and then</td><td>The game checking whether a new build has been deployed, so it can ask you to reload.</td></tr>
+    <tr><td>a <code>ws://</code> or <code>wss://</code> connection</td><td>A WebSocket to the game server. Click it and the Messages pane shows each frame: JSON you can read, or binary.</td></tr>
+  </tbody>
+</table>
+
+<h3>The Console</h3>
+<p>A few one-liners that work on many three.js games:</p>
+<pre data-lang="ts">
+window.__THREE__                      // three.js sets this to its version number, e.g. "187"
+document.querySelector('canvas')       // the WebGL canvas, and its size
+performance.getEntriesByType('resource')
+  .map((r) => [r.name.split('/').pop(), Math.round(r.transferSize / 1024) + ' KB'])  // every file and its size
+</pre>
+
+<h3>The Performance tab</h3>
+<p>
+  Record a few seconds of play. You'll see how long each frame takes, how much of it is JavaScript and how much is
+  the GPU, and whether garbage collection causes spikes. Compare a game that feels smooth with one that doesn't, and
+  you'll start to see why <a href="rendering.html">pools and instancing</a> matter.
+</p>
+
+<h3>A WebGL frame capture</h3>
+<p>
+  The Spector.js browser extension captures one frame and lists every draw call with its shader and textures. It's the
+  best way to understand how a game builds its look: how many passes, which post-processing effects, whether
+  outlines come from a depth pass or from drawing models twice.
+</p>
+
+<h2>Looking inside a glTF model</h2>
+<p>
+  A <code>.glb</code> file starts with a 12-byte header, then a chunk of JSON that describes everything in it, then
+  the binary data. The JSON is readable: node names, materials, animations, and the extensions it needs. Node and
+  material names are especially telling, because artists name things after what the code needs: an empty node called
+  <code>muzzle</code> or a material called <code>team</code> is a clue to how the game uses the model.
+</p>
+<pre data-lang="ts">
+/** read the JSON part of a .glb file (no 3D library needed) */
+async function glbInfo(file: Blob) {
+  const buf = await file.arrayBuffer();
+  const v = new DataView(buf);
+  if (v.getUint32(0, true) !== 0x46546c67) throw new Error('not a .glb'); // "glTF" in ASCII
+  const jsonLength = v.getUint32(12, true);                                // the first chunk is the JSON
+  const json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 20, jsonLength)));
+  return {
+    nodes: json.nodes?.map((n: { name?: string }) => n.name),
+    materials: json.materials?.map((m: { name?: string }) => m.name),
+    animations: json.animations?.map((a: { name?: string }) => a.name),
+    skins: json.skins?.length ?? 0,
+    extensions: json.extensionsUsed,
+  };
+}
+</pre>
+
+<figure class="demo" data-demo="glb">
+  <div class="head"><strong>Try it: inspect a .glb</strong><span>the file stays on your computer</span></div>
+  <div class="controls"><label>Choose a model <input type="file" accept=".glb,model/gltf-binary" data-k="file" /></label></div>
+  <pre class="glb-out" aria-live="polite">Pick a .glb file, for example public/models/player.glb from this repository.</pre>
+  <figcaption>Runs the function above in your browser. Try it on Splat Arena's own models: <code>player.glb</code> shows the joints and their <code>_mesh</code> parts, the seven animation clips and the <code>team</code> and <code>accent</code> materials; <code>marker.glb</code> shows the <code>muzzle</code> node; <code>sniper.glb</code> shows a skinned body.</figcaption>
+</figure>
+
+<h2>Patterns worth noticing</h2>
+<p>
+  When you look at a few games this way, the same patterns come up again and again. Each is covered somewhere in
+  this guide:
+</p>
+<ul>
+  <li><strong>Modular gear</strong>: one file per mask, marker body or hopper, with named attachment points. See <a href="loadouts.html">Designing a loadout system</a>.</li>
+  <li><strong>Shared skeletons</strong>: every character and garment weighted to one rig, so animations are made once. See <a href="art.html">Models and animation</a>.</li>
+  <li><strong>Animation as data</strong>: clips in JSON with a frame rate, loop flag, blend mode, events and left/right variants, loaded on demand.</li>
+  <li><strong>Unlit or toon materials</strong> (<code>KHR_materials_unlit</code>, banded lighting) for a stylised look that's also cheap on phones. See <a href="rendering.html">The arcade look</a>.</li>
+  <li><strong>Compressed meshes</strong> (<code>EXT_meshopt_compression</code>, <code>KHR_mesh_quantization</code>), the same as Splat Arena uses.</li>
+  <li><strong>A separate API host</strong> for accounts and inventories, apart from the game servers that run matches.</li>
+</ul>
+
+<div class="note try">
+  <span class="tag">A good exercise</span>
+  <p>
+    Pick one feature you liked in another game, write down only <em>what it does</em> from a player's point of view,
+    close the tools, and design your own version from that description, like the loadout chapter does. You'll learn
+    more than from reading their code, and what you make will be yours.
+  </p>
+</div>

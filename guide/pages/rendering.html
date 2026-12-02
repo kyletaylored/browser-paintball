@@ -1,0 +1,178 @@
+<h1>The arcade look</h1>
+<p class="lede">
+  Splat Arena is drawn like a comic: flat colours in a few hard bands of light, and thick ink lines round every
+  shape. None of that is painted into the models. Two small pieces of rendering code do it to everything on screen.
+</p>
+
+<h2>A three.js frame in one paragraph</h2>
+<p>
+  three.js keeps a <strong>scene graph</strong>: a tree of objects, each with a position, rotation and scale
+  relative to its parent. A <strong>mesh</strong> is geometry (triangles) plus a <strong>material</strong> (how
+  its surface reacts to light). A <strong>camera</strong> says where you're looking from, and the
+  <strong>renderer</strong> turns all of it into pixels with WebGL. Splat Arena adds one more stage: instead of
+  drawing straight to the screen, it draws into an off-screen image, then runs a few full-screen effects over that
+  image (outlines, glow, colour grading, anti-aliasing) before showing it.
+</p>
+<pre data-lang="ts" data-file="src/render.ts">
+const renderer = new THREE.WebGLRenderer({ canvas, powerPreference: 'high-performance', antialias: false, stencil: false, depth: false });
+renderer.setPixelRatio(LOW_QUALITY ? 1 : Math.min(window.devicePixelRatio, 2));
+
+const composer = new EffectComposer(renderer, { frameBufferType: THREE.HalfFloatType });
+composer.addPass(new RenderPass(scene, camera)); // 1. draw the scene into a buffer
+composer.addPass(new EffectPass(                 // 2. all of these merged into ONE full-screen shader
+  camera,
+  new InkEffect(),                                //    the comic outlines (below)
+  new BloomEffect({ mipmapBlur: true, luminanceThreshold: 0.8, intensity: 0.6 }),
+  new VignetteEffect({ darkness: 0.42, offset: 0.32 }),
+  new ToneMappingEffect({ mode: ToneMappingMode.NEUTRAL }),
+));
+composer.addPass(new EffectPass(camera, new SMAAEffect())); // 3. smooth the jaggies
+</pre>
+<div class="note why">
+  <span class="tag">Why turn anti-aliasing off on the renderer?</span>
+  <p>
+    The renderer's built-in anti-aliasing (MSAA) only applies when drawing straight to the screen. Once you
+    render into an off-screen buffer for effects, it's wasted work, so the composer does its own pass (SMAA) at the
+    end instead. The <code>postprocessing</code> library also merges every effect in one <code>EffectPass</code>
+    into a single shader, so four effects cost about as much as one.
+  </p>
+</div>
+
+<h2>Banded light: toon materials</h2>
+<p>
+  A normal material shades smoothly: the more a surface faces the light, the brighter it gets, in a continuous
+  gradient. A <strong>toon</strong> (cel-shaded) material looks the brightness up in a tiny strip of a few colours
+  instead, so the gradient snaps into bands. three.js has <code>MeshToonMaterial</code> for exactly this; you give
+  it a <code>gradientMap</code>, a texture a few pixels wide.
+</p>
+<pre data-lang="ts" data-file="src/toon.ts">
+/** the light bands: shadow, mid, lit (a tiny texture, sampled without blending between steps) */
+function gradient(): THREE.DataTexture {
+  const tones = [70, 150, 235, 255];
+  const data = new Uint8Array(tones.length * 4);
+  tones.forEach((t, i) => data.set([t, t, t, 255], i * 4));
+  const tex = new THREE.DataTexture(data, tones.length, 1, THREE.RGBAFormat);
+  tex.minFilter = tex.magFilter = THREE.NearestFilter; // the important bit: no blending between bands
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+</pre>
+<p>
+  Every model, whether made in code or in Blender, is exported with ordinary realistic materials.
+  <code>toonify()</code> walks a loaded model and swaps each one for a toon material in the same colour, caching
+  the swap so 20 players share one material instead of making 20 copies. Artists never have to think about it.
+</p>
+
+<figure class="demo" data-demo="toon">
+  <div class="head"><strong>Try it: smooth vs. banded light</strong><span>drag on the picture to move the light</span></div>
+  <canvas width="760" height="280" aria-label="A sphere lit smoothly next to the same sphere lit in bands"></canvas>
+  <div class="controls">
+    <label>Bands <input type="range" min="2" max="8" value="4" step="1" data-k="bands" /> <output data-o="bands">4</output></label>
+    <label><input type="checkbox" data-k="ink" checked /> Ink outline</label>
+  </div>
+  <figcaption>Left: smooth shading. Right: the same light looked up in a strip of bands, like <code>gradientMap</code> with nearest-neighbour filtering.</figcaption>
+</figure>
+
+<h2>Ink lines from the depth buffer</h2>
+<p>
+  There are two common ways to outline 3D objects. The <em>inverted hull</em> draws each model a second time,
+  slightly bigger, in black, with its front faces hidden. It's simple but doubles the draw calls and needs care per
+  model. Splat Arena uses the other way: a single full-screen pass that finds edges in the <strong>depth
+  buffer</strong>, the per-pixel “how far away is this” image every 3D renderer makes anyway.
+</p>
+<p>
+  The idea: along a flat surface, depth changes smoothly. At a silhouette it jumps; at a crease where two faces
+  meet, its slope changes. Both show up in the <em>second difference</em>: compare each pixel with its neighbours
+  either side. The neat trick is to use 1/depth, which is exactly linear across any flat surface in screen space, so
+  flat floors and walls give zero even at grazing angles, and only real edges light up.
+</p>
+<pre data-lang="glsl" data-file="src/toon.ts">
+// 1 / distance: straight lines on screen for any flat surface, so a flat face (the ground at a
+// grazing angle, a wall) has no second difference, and only edges and creases show up
+float inv(const in vec2 uv) {
+  return 1.0 / max(-getViewZ(readDepth(uv)), 0.001);
+}
+
+void mainImage(const in vec4 inputColor, const in vec2 uv, const in float depth, out vec4 outputColor) {
+  vec2 t = texelSize * thickness;
+  float c = 1.0 / max(-getViewZ(depth), 0.001);
+  float dx = abs(inv(uv - vec2(t.x, 0.0)) + inv(uv + vec2(t.x, 0.0)) - 2.0 * c);
+  float dy = abs(inv(uv - vec2(0.0, t.y)) + inv(uv + vec2(0.0, t.y)) - 2.0 * c);
+  float edge = max(dx, dy) / c;
+  // the sky gets no line; lines fade out in the distance so far fields don't go grey
+  float dist = 1.0 / c;
+  float e = smoothstep(threshold, threshold * 2.5, edge) * (1.0 - smoothstep(70.0, 160.0, dist)) * step(depth, 0.9999);
+  outputColor = vec4(mix(inputColor.rgb, ink, e), inputColor.a);
+}
+</pre>
+<p>
+  Because it works on the final image, everything gets the same lines for free: code-made bunkers, Blender-made
+  players, holiday props, even paint splats. The line thickness scales with the screen height, so lines look equally
+  bold on a phone and a 4K monitor.
+</p>
+<div class="note gotcha">
+  <span class="tag">Things that shouldn't be outlined</span>
+  <p>
+    Anything that doesn't write to the depth buffer is invisible to this pass. The game uses that on purpose: the
+    glass bubble on an astronaut's helmet and the glow round a paintball are drawn with <code>depthWrite: false</code>,
+    so they get no outline.
+  </p>
+</div>
+
+<h2>Hundreds of paintballs, three draw calls</h2>
+<p>
+  Every separate mesh costs a <em>draw call</em>, a round trip from JavaScript to the GPU, and draw calls, not
+  triangles, are usually what limits a WebGL game. A ramping marker fires 10 balls a second; twelve players can
+  have hundreds in the air. So every ball is one <strong>instance</strong> of three
+  <code>InstancedMesh</code>es: a head, a streak behind it and a soft glow. Each frame the game writes one matrix
+  (position, rotation, scale) per ball into each buffer, sets the count, and draws all of them in three calls.
+</p>
+<pre data-lang="ts" data-file="src/paintballs.ts">
+for (const b of this.pool) {
+  if (!b.active) continue;
+  // never smaller than a few pixels on screen, however far away
+  const r = Math.max(L.head, Math.hypot(b.x - eye.x, b.y - eye.y, b.z - eye.z) * MIN_ANGLE);
+  this.p.set(b.x, b.y, b.z);
+  this.heads.setMatrixAt(n, this.m.compose(this.p, this.q.identity(), this.s.setScalar(r)));
+  this.heads.setColorAt(n, this.c.setHex(b.color));
+  // the streak points back along the flight, no longer than the ball has flown
+  const speed = Math.hypot(b.vx, b.vy, b.vz);
+  const len = Math.min(L.streakMax, speed * L.streakPerSpeed, speed * b.age);
+  this.dir.set(-b.vx / speed, -b.vy / speed, -b.vz / speed);
+  this.q.setFromUnitVectors(Paintballs.Z, this.dir);
+  this.tails.setMatrixAt(n, this.m.compose(this.p, this.q, this.s.set(r * L.tailWidth, r * L.tailWidth, len)));
+  n++;
+}
+for (const mesh of this.meshes) { mesh.count = n; mesh.instanceMatrix.needsUpdate = true; }
+</pre>
+<div class="note why">
+  <span class="tag">Readability beats realism</span>
+  <p>
+    A real paintball is a 17 mm dot at 85 m/s: drawn to scale you'd never see one coming. The streak shows which
+    way it's going, the minimum on-screen size keeps it visible at range, and the glow is what you see when one comes
+    straight at you, end-on to its streak. Games are full of these honest cheats.
+  </p>
+</div>
+
+<h2>Paint that wraps round bunkers</h2>
+<p>
+  A splat on the ground is just a flat square with a splat texture. On an inflatable can or a pyramid, a flat
+  square would stick out into the air. So splats on bunkers are <strong>decals</strong>: three's
+  <code>DecalGeometry</code> projects a box onto the bunker's own mesh and cuts out the triangles inside it, so the
+  splat follows the curve. Faces turned away from the shot are dropped, so paint doesn't come through the back of a
+  thin wall. The decal becomes a child of the bunker, so it wobbles with it when the next ball lands.
+</p>
+<p>
+  Splats and droplet bursts come from <strong>fixed-size pools</strong>: 500 splat meshes and 900 droplets made at
+  the start and reused oldest-first, like a ring. Nothing is created or thrown away in the middle of a fight, which
+  keeps the garbage collector from causing stutters. Even the splat shapes are made in code: four random blobs drawn
+  on a canvas when the game starts and used as textures.
+</p>
+
+<h2>Quality settings that are actually used</h2>
+<ul>
+  <li><code>?low</code> turns off shadows, bloom, vignette and SMAA and renders at 1× pixel ratio. The ink lines stay, because they're the look.</li>
+  <li>Phones and tablets start on low automatically (detected with <code>matchMedia('(pointer: coarse)')</code>), at 1.25× instead of their native 3×: still sharp, a fraction of the pixels.</li>
+  <li>The choice is saved in <code>localStorage</code> and can be changed in Settings.</li>
+</ul>

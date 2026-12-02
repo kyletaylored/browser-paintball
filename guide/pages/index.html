@@ -1,0 +1,130 @@
+<h1>How a browser paintball game is built</h1>
+<p class="lede">
+  Splat Arena is a multiplayer paintball game that runs in a web page: two teams, inflatable bunkers, paint that
+  arcs, drops and sometimes bounces, bots that take cover, and an arcade look with ink outlines. This guide walks
+  through how every part of it works, using the game's own code as the textbook.
+</p>
+
+<div class="hero-stats">
+  <div><b>~17k</b><span>lines of TypeScript, client, server and tools</span></div>
+  <div><b>1</b><span>shared simulation the browser and the server both run</span></div>
+  <div><b>0</b><span>game engines and physics libraries</span></div>
+  <div><b>~1 MB</b><span>of compressed 3D models, all made by the project</span></div>
+</div>
+
+<h2>Who this is for</h2>
+<p>
+  You know some JavaScript or TypeScript and you're curious how games actually work: why the paint you see on your
+  screen matches what the server decides, how a cartoon look is drawn, how a bot decides where to hide. Each chapter
+  takes one system, explains the idea in plain terms first, then shows the real code that does it, trimmed down and
+  linked to the full file on GitHub.
+</p>
+<p>
+  You don't need to read in order, but the first four chapters build on each other: the <a href="loop.html">game
+  loop</a> sets up the fixed time step that the <a href="physics.html">physics</a> relies on, and the
+  <a href="netcode.html">netcode</a> only works because both sides run that same physics.
+</p>
+
+<div class="note try">
+  <span class="tag">Run it yourself</span>
+  <p>
+    Everything here is in the repository. With Node 20.19 or newer: <code>npm install</code>, then
+    <code>npm run dev</code>, and open <code>http://localhost:5173</code>. Open a second window to play against
+    yourself, or let the server fill both teams with bots. Add <code>?lag=150</code> to the address to feel what
+    the netcode chapter is about.
+  </p>
+</div>
+
+<h2>The big picture</h2>
+<p>
+  The game is three programs that share one folder of code. The <strong>browser</strong> draws the world, reads
+  your keys and predicts your movement. The <strong>server</strong> runs the match and is the only one allowed to
+  say who got hit. The <strong>tools</strong> build the 3D models and test everything without a browser. The
+  <code>shared/</code> folder is the trick that holds it together: movement, paintball flight and collision are
+  written once, with no browser or Node APIs in them, so both sides run exactly the same rules.
+</p>
+
+<figure class="diagram">
+  <svg viewBox="0 0 760 330" role="img" aria-labelledby="arch-t">
+    <title id="arch-t">The browser and the server both import the shared simulation; they talk over a WebSocket and a WebRTC data channel</title>
+    <defs>
+      <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#0b0a10"/></marker>
+    </defs>
+    <g font-family="system-ui, sans-serif" font-size="14" fill="#221e29">
+      <rect x="20" y="20" width="250" height="200" rx="4" fill="#fff" stroke="#0b0a10" stroke-width="3"/>
+      <rect x="20" y="20" width="250" height="34" fill="#0b0a10"/>
+      <text x="36" y="43" fill="#ffd23f" font-family="Arial Black, sans-serif" font-size="15">BROWSER  src/</text>
+      <text x="36" y="80">three.js scene, toon look</text>
+      <text x="36" y="104">input: mouse, controller, touch</text>
+      <text x="36" y="128">prediction of your own player</text>
+      <text x="36" y="152">interpolation of everyone else</text>
+      <text x="36" y="176">sound, HUD, menus</text>
+      <text x="36" y="200">paint you see straight away</text>
+
+      <rect x="490" y="20" width="250" height="200" rx="4" fill="#fff" stroke="#0b0a10" stroke-width="3"/>
+      <rect x="490" y="20" width="250" height="34" fill="#0b0a10"/>
+      <text x="506" y="43" fill="#ffd23f" font-family="Arial Black, sans-serif" font-size="15">SERVER  server/</text>
+      <text x="506" y="80">runs every player's movement</text>
+      <text x="506" y="104">flies every paintball</text>
+      <text x="506" y="128">decides every hit (lag-compensated)</text>
+      <text x="506" y="152">runs the match and the votes</text>
+      <text x="506" y="176">bots: A*, cover, aim</text>
+      <text x="506" y="200">20 snapshots a second</text>
+
+      <rect x="255" y="252" width="250" height="64" rx="4" fill="#ffd23f" stroke="#0b0a10" stroke-width="3"/>
+      <text x="380" y="278" text-anchor="middle" font-family="Arial Black, sans-serif" font-size="15">SHARED  shared/</text>
+      <text x="380" y="300" text-anchor="middle">sim · maps · codec · protocol · rules</text>
+
+      <path d="M145 222 L300 250" stroke="#0b0a10" stroke-width="3" fill="none" marker-end="url(#ah)"/>
+      <path d="M615 222 L460 250" stroke="#0b0a10" stroke-width="3" fill="none" marker-end="url(#ah)"/>
+      <text x="168" y="250" font-size="12" fill="#5b5566">imports</text>
+      <text x="548" y="250" font-size="12" fill="#5b5566">imports</text>
+
+      <path d="M275 90 L485 90" stroke="#0b0a10" stroke-width="3" marker-end="url(#ah)" marker-start="url(#ah)"/>
+      <text x="380" y="80" text-anchor="middle" font-size="13">WebSocket (JSON + binary)</text>
+      <path d="M275 150 L485 150" stroke="#d01f86" stroke-width="3" stroke-dasharray="7 5" marker-end="url(#ah)" marker-start="url(#ah)"/>
+      <text x="380" y="140" text-anchor="middle" font-size="13" fill="#a0186a">WebRTC data channel (UDP)</text>
+      <text x="380" y="172" text-anchor="middle" font-size="12" fill="#5b5566">snapshots, acks, inputs</text>
+    </g>
+  </svg>
+  <figcaption>One simulation, two places it runs. The server's copy is the truth; the browser's copy is a fast guess that keeps checking itself against it.</figcaption>
+</figure>
+
+<h2>A map of the repository</h2>
+<table>
+  <thead><tr><th>Folder</th><th>What lives there</th><th>Read first</th></tr></thead>
+  <tbody>
+    <tr><td><code>shared/</code></td><td>Rules both sides run: movement, paintball flight, collision, the fields, the wire format, firing modes, objectives.</td><td><code>sim.ts</code>, <code>protocol.ts</code></td></tr>
+    <tr><td><code>src/</code></td><td>The browser game: the loop, rendering, models, sound, input, menus, HUD, networking.</td><td><code>main.ts</code>, <code>player.ts</code></td></tr>
+    <tr><td><code>server/</code></td><td>The authoritative server, the bots, the WebRTC link, voice tokens, and the headless tests.</td><td><code>index.ts</code>, <code>bots.ts</code></td></tr>
+    <tr><td><code>scripts/</code></td><td>Asset pipelines: models from code, models from Blender, characters from a generated mesh.</td><td><code>build-assets.ts</code>, <code>player-rig.ts</code></td></tr>
+    <tr><td><code>art/</code></td><td>Blender build scripts (Python) and the sources for the Blender-made models.</td><td><code>player.py</code>, <code>bunkers.py</code></td></tr>
+    <tr><td><code>public/models/</code></td><td>The finished glTF models the game loads, about 1 MB in all.</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>How it grew</h2>
+<p>
+  The whole game was built in about a week, one feature per branch and pull request, with tests added as each risky
+  part landed. The order is a good lesson on its own: get something playable, make it multiplayer, make the
+  multiplayer <em>correct</em>, then make it look and feel good.
+</p>
+<ol class="timeline">
+  <li><b>Day 1</b>A first-person arena with a multiplayer server, synthesised sound effects, CI, rounds, names and a scoreboard.</li>
+  <li><b>Day 2</b>Bots. Movement moved onto the server with client prediction. Lag compensation. A binary wire format. A deployable container. Generated 3D models. Controller support. Menus.</li>
+  <li><b>Day 3</b>Fake packet loss, then a WebRTC data channel to beat it. More fields, team voice chat, paint that bounces, crouching and lying down, third person.</li>
+  <li><b>Day 4</b>Eliminated players walk off. Firing modes. A Blender pipeline. An arcade score bar, event feed, spectating, broadcast-style replays between points, cel shading and ink outlines.</li>
+  <li><b>Days 5–6</b>A moon field, touch controls for phones, holiday fields, paint at a realistic speed, paint splats that wrap round bunkers, objectives (buzzers and capture the flag), the first player characters.</li>
+  <li><b>Day 7</b>A character whose whole body came from an image-to-3D tool, skinned onto the game's rig by a script.</li>
+</ol>
+
+<div class="note why">
+  <span class="tag">The lesson in that order</span>
+  <p>
+    Networking decisions are the hardest to change later. Moving movement onto the server on day 2, while the game was
+    still small, cost one pull request. Doing it after the art, the bots and the modes existed would have touched all of them.
+  </p>
+</div>
+
+<h2>The chapters</h2>
+<!-- contents -->

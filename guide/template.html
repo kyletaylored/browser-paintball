@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{title}}</title>
+    <meta name="description" content="{{description}}" />
+    <meta name="theme-color" content="#16131c" />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="style.css" />
+    <script src="demos.js" defer></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to the chapter</a>
+    <header class="top">
+      <a class="brand" href="./"><img src="icon.svg" alt="" width="34" height="34" /><span>Splat Arena <em>dev guide</em></span></a>
+      <a class="play" href="https://splat-arena.fly.dev/">Play the game</a>
+      <a class="repo" href="{{repo}}">Source on GitHub</a>
+    </header>
+    <div class="layout">
+      <nav class="chapters" aria-label="Chapters">
+        <details open>
+          <summary>Chapters</summary>
+          <ol>
+{{nav}}
+          </ol>
+        </details>
+        <script>
+          // on a phone the list sits above the chapter: start it folded
+          if (matchMedia('(max-width: 980px)').matches) document.querySelector('.chapters details').open = false;
+        </script>
+      </nav>
+      <main id="main">
+        <p class="kicker">{{chapter}}</p>
+{{body}}
+{{pager}}
+      </main>
+    </div>
+    <footer class="foot">
+      <p>
+        A guide to how <a href="{{repo}}">Splat Arena</a> is built. Every snippet links to the real file it comes from;
+        the code on <code>main</code> wins if they ever disagree.
+      </p>
+    </footer>
+  </body>
+</html>

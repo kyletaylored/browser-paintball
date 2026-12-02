@@ -1,0 +1,153 @@
+<h1>Sound</h1>
+<p class="lede">
+  Splat Arena has no audio files. Every sound, from the pop of a shot to the splat, the whizz of a near miss and the
+  horn at the end of a point, is computed sample by sample in code when the game starts. Then it's placed in 3D
+  so you can hear where it came from.
+</p>
+
+<h2>Sound is just numbers</h2>
+<p>
+  Digital audio is a list of numbers between -1 and 1, the position of a speaker cone, 44,100 or 48,000 times a
+  second. The Web Audio API lets you create an <code>AudioBuffer</code>, fill that list yourself, and play it like any
+  recording. So “making a sound effect” becomes writing a function of time. Most game sounds are built from three
+  ingredients:
+</p>
+<table>
+  <thead><tr><th>Ingredient</th><th>In code</th><th>Sounds like</th></tr></thead>
+  <tbody>
+    <tr><td>A tone</td><td><code>Math.sin(phase)</code>, with <code>phase</code> advanced by the frequency each sample</td><td>a beep, a thump (if low), a ring</td></tr>
+    <tr><td>Noise</td><td><code>Math.random() * 2 - 1</code></td><td>air, hiss, a crack</td></tr>
+    <tr><td>A filter</td><td><code>lp += (n - lp) * k</code>: each sample moves part of the way toward the input</td><td>low <code>k</code> keeps the rumble and loses the fizz; <code>n - lp</code> is the fizz alone</td></tr>
+  </tbody>
+</table>
+<p>
+  Multiply any of them by an <strong>envelope</strong> (usually <code>Math.exp(-t * rate)</code>, a fast decay)
+  and add them together. Here's the marker shot: a low thump whose pitch falls fast, a puff of filtered air, and a
+  very short bright crack.
+</p>
+<pre data-lang="ts" data-file="src/audio.ts">
+// pneumatic pop: a falling low thump, a puff of filtered air and a short bright crack
+shot: make(0.2, (d, sr) => {
+  let lp = 0;
+  let phase = 0;
+  for (let i = 0; i &lt; d.length; i++) {
+    const t = i / sr;                                  // seconds since the start
+    const n = Math.random() * 2 - 1;                   // white noise
+    lp += (n - lp) * 0.3;                              // low-passed noise: air
+    phase += (TAU * (55 + 150 * Math.exp(-t * 32))) / sr; // pitch sweeps from 205 Hz down to 55
+    const thump = Math.sin(phase) * Math.exp(-t * 26);
+    const air = lp * Math.exp(-t * 38);
+    const crack = (n - lp) * Math.exp(-t * 140);       // high-passed noise, gone in a few ms
+    d[i] = thump * 0.9 + air * 0.7 + crack * 0.45;
+  }
+}),
+</pre>
+
+<figure class="demo" data-demo="sounds">
+  <div class="head"><strong>Try it: the game's sound effects</strong><span>generated in your browser from the code above</span></div>
+  <canvas width="760" height="200" aria-label="Waveform of the last sound played"></canvas>
+  <div class="controls" data-sounds>
+    <button type="button" data-sound="shot">Shot</button>
+    <button type="button" data-sound="splat">Splat</button>
+    <button type="button" data-sound="whizz">Near miss</button>
+    <button type="button" data-sound="bounce">Bounce</button>
+    <button type="button" data-sound="hit">Hit</button>
+    <button type="button" data-sound="confirm">Elimination</button>
+  </div>
+  <figcaption>Each button builds the sound from scratch and plays it, then draws its waveform. Listen for the falling pitch in the shot and the “doppler” drop in the near miss.</figcaption>
+</figure>
+
+<div class="note why">
+  <span class="tag">Why synthesise instead of recording?</span>
+  <ul>
+    <li>No files to download, license or keep track of.</li>
+    <li>Every sound is a few numbers you can tune in a code review: “make the splat wetter” is a pull request.</li>
+    <li>Swapping in a recording later is easy: decode the file into the same slot (<code>SOUNDS[name]</code>), and nothing else changes.</li>
+  </ul>
+</div>
+
+<h2>Small things that make sound feel real</h2>
+<ul>
+  <li>
+    <strong>Random pitch.</strong> Each play is sped up or slowed down by up to ±6%. Hearing the identical sample
+    ten times a second while ramping sounds like a machine; tiny variation sounds like a real marker.
+  </li>
+  <li>
+    <strong>Footsteps from distance, not time.</strong> A step plays every 1.75 m walked, so sprinting gives faster
+    steps and standing still gives none, with no animation timing to keep in sync.
+  </li>
+  <li>
+    <strong>A voice limit.</strong> At most 48 sounds play at once. In a big firefight the extras are quietly
+    skipped rather than turning into a distorted wall of noise.
+  </li>
+  <li>
+    <strong>Near misses.</strong> When a ball's path passes close to your head, the paintball code tells the sound
+    system, which plays a whizz where the ball went by. It's one of the best ways to tell a player they're under fire.
+  </li>
+</ul>
+<pre data-lang="ts" data-file="src/audio.ts">
+/** turns distance walked into footstep events */
+export class Footsteps {
+  private dist = 0;
+  constructor(private stride = 1.75) {}
+
+  /** returns true when a foot lands */
+  update(moved: number, onGround: boolean): boolean {
+    if (!onGround || moved &lt;= 0) return false;
+    this.dist += moved;
+    if (this.dist &lt; this.stride) return false;
+    this.dist %= this.stride;
+    return true;
+  }
+}
+</pre>
+
+<h2>3D sound</h2>
+<p>
+  three.js puts an <code>AudioListener</code> on the camera, which keeps the Web Audio listener's position and
+  direction in step with your view. Each sound in the world gets its own <code>PannerNode</code> at the point it
+  happened. The <code>HRTF</code> panning model filters the sound the way your head and ears would, so on headphones
+  you can tell front from back and left from right, not just loud from quiet.
+</p>
+<pre data-lang="ts" data-file="src/audio.ts">
+/** a sound at a point in the world */
+playAt(name: SoundName, x: number, y: number, z: number, opts: PlayOpts = {}): void {
+  const v = this.voice(name, opts);   // the buffer, with a gain and a random pitch
+  if (!v) return;
+  const p = this.listener!.context.createPanner();
+  p.panningModel = 'HRTF';            // filters like a real head: front/back, up/down
+  p.distanceModel = 'inverse';        // halves in loudness as distance doubles (past refDistance)
+  p.refDistance = 3;
+  p.rolloffFactor = 1.1;
+  p.maxDistance = 90;
+  p.positionX.value = x;
+  p.positionY.value = y;
+  p.positionZ.value = z;
+  v.out.connect(p);
+  p.connect(this.listener!.getInput());
+  v.src.addEventListener('ended', () => p.disconnect()); // clean up, or the graph grows forever
+}
+</pre>
+<div class="note gotcha">
+  <span class="tag">Browsers won't play sound until you click</span>
+  <p>
+    To stop pages blaring audio at you, browsers keep every <code>AudioContext</code> suspended until the user
+    interacts with the page. The game creates nothing until the first click or key press calls
+    <code>unlock()</code>, and builds all its sounds then. If you try to play earlier, nothing happens and nothing errors.
+  </p>
+</div>
+
+<h2>Team voice chat</h2>
+<p>
+  Voice is a different problem: live audio from one player to their teammates, with as little delay as possible.
+  Sending it through the game server would add load and latency, and sending it peer to peer between 12 players means
+  each one uploads 11 streams. The usual answer is an <strong>SFU</strong> (selective forwarding unit): each player
+  sends <em>one</em> stream to a media server, and it forwards copies to whoever may hear them.
+</p>
+<p>
+  Splat Arena uses LiveKit as its SFU, and keeps the game server in charge of who's who. When you join a team, the
+  game server hands your browser a short-lived signed token that names you and your team. The media server enforces
+  it: your microphone track can only be subscribed to by your teammates, and the browser can't change what the token
+  says. The microphone only opens while you hold push-to-talk, and the voice library (about 150 KB) is only
+  downloaded once there's another human in the match.
+</p>

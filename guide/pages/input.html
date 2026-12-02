@@ -1,0 +1,148 @@
+<h1>Controls</h1>
+<p class="lede">
+  The game plays with a mouse and keyboard, a controller (including a phone with a clip-on controller), or a touch
+  screen on its own. Each needs its own handling, and all of them end up as one set of actions the rest of the game
+  reads without caring where they came from.
+</p>
+
+<h2>One place for input</h2>
+<p>
+  <code>src/input.ts</code> owns everything the player presses. Each frame, the loop calls <code>input.poll()</code>,
+  then reads plain values: how far forward and right to move, whether fire is held, whether jump was pressed this
+  frame, and how far to turn. Movement code never sees a key code or a button index. That separation is what made
+  adding touch controls a one-file change.
+</p>
+
+<h2>Mouse and keyboard: pointer lock</h2>
+<p>
+  A first-person game needs the mouse to turn you endlessly, not stop at the edge of the screen. The browser's
+  <strong>Pointer Lock API</strong> hides the cursor and reports raw movement instead of a position:
+  <code>movementX</code> and <code>movementY</code> on every <code>mousemove</code>. The game adds those up between
+  frames and turns the camera by the total.
+</p>
+<pre data-lang="ts">
+canvas.addEventListener('click', () => canvas.requestPointerLock());
+document.addEventListener('pointerlockchange', () => {
+  playing = document.pointerLockElement === canvas; // Esc releases it: that's the pause menu
+});
+document.addEventListener('mousemove', (e) => {
+  if (!playing) return;
+  dx += e.movementX; // summed; the loop takes them once per frame
+  dy += e.movementY;
+});
+</pre>
+<div class="note gotcha">
+  <span class="tag">Pointer lock is earned</span>
+  <p>
+    Like audio, pointer lock only works from a user gesture (a click), and the browser always lets the player
+    escape with Esc. So “Esc opens the pause menu” isn't a design choice, it's how the platform works. Design the
+    menu around it.
+  </p>
+</div>
+
+<h3>Tap or hold</h3>
+<p>
+  Crouch and lie down work both ways: tap the key and you stay down until you tap it again, or hold it and you're
+  down only while it's held. The input code times each press: shorter than a tap threshold, it toggles; longer,
+  it releases when you let go. Players pick whichever they prefer without a setting.
+</p>
+
+<h2>Controllers: the Gamepad API</h2>
+<p>
+  The <strong>Gamepad API</strong> has no button events. You poll <code>navigator.getGamepads()</code> every frame
+  and read the state. Controllers that report the <em>standard mapping</em> (nearly all of them) put the face
+  buttons, triggers and sticks at fixed indices, so one layout works for every brand. Browsers only reveal a
+  controller after a button is pressed (to stop sites fingerprinting your hardware), so the menu says “press any button”.
+</p>
+<h3>Making a stick feel good</h3>
+<p>
+  Raw stick values are noisy and linear, and linear aiming feels awful: either too slow to turn around or too twitchy
+  to aim. Three standard fixes, all in pure functions that the tests run without a browser:
+</p>
+<ol>
+  <li><strong>A radial deadzone.</strong> Sticks never rest at exactly zero, so anything inside a small circle counts as zero. It's a circle, not a square per axis, so diagonals stay round, and the output is rescaled so it starts from 0 at the edge of the deadzone instead of jumping.</li>
+  <li><strong>A response curve.</strong> The stick's tilt is squared: half a tilt gives a quarter of the speed. Small movements aim finely, a full push turns fast.</li>
+  <li><strong>Turn boost.</strong> Hold the stick at the edge for a moment and turning speeds up by up to 70%, for spinning round to face someone behind you.</li>
+</ol>
+<pre data-lang="ts" data-file="src/gamepad.ts">
+/**
+ * Radial deadzone: inside `dz` is zero, outside is rescaled so the output still runs 0..1 from the
+ * deadzone edge (no jump in speed when you leave it). Radial, not per-axis, so diagonals stay round.
+ */
+export function radialDeadzone(x: number, y: number, dz: number) {
+  const len = Math.hypot(x, y);
+  if (len &lt;= dz) return { x: 0, y: 0, mag: 0 };
+  const mag = Math.min(1, (len - dz) / (1 - dz));
+  return { x: (x / len) * mag, y: (y / len) * mag, mag };
+}
+
+/** stick (after the deadzone) → look speed in rad/s, with the response curve applied to its length */
+export function lookRates(x: number, y: number, sensitivity: number, boost: number) {
+  const d = radialDeadzone(x, y, LOOK_DEADZONE);
+  if (d.mag === 0) return { yaw: 0, pitch: 0 };
+  const curved = Math.pow(d.mag, LOOK_EXPONENT) / d.mag; // scale factor keeping the direction
+  const k = sensitivity * (1 + boost);
+  return { yaw: d.x * curved * LOOK_YAW_SPEED * k, pitch: d.y * curved * LOOK_PITCH_SPEED * k };
+}
+</pre>
+
+<figure class="demo" data-demo="stick">
+  <div class="head"><strong>Try it: a thumbstick</strong><span>drag the knob</span></div>
+  <canvas width="760" height="280" aria-label="A virtual thumbstick and the turn speed it produces"></canvas>
+  <div class="controls">
+    <label>Deadzone <input type="range" min="0" max="0.4" value="0.15" step="0.01" data-k="dz" /> <output data-o="dz">0.15</output></label>
+    <label>Curve <input type="range" min="1" max="3" value="2" step="0.1" data-k="exp" /> <output data-o="exp">2.0</output></label>
+  </div>
+  <figcaption>Left: the stick, with the deadzone shaded. Right: turn speed against tilt, raw (cyan) and after the deadzone and curve (yellow). The dot is where your knob is.</figcaption>
+</figure>
+
+<h3>A light touch of aim help</h3>
+<p>
+  Aiming with a thumb is harder than with a mouse, so on a controller the turn speed drops to 55% while the
+  crosshair is over an opponent. It doesn't move your aim for you; it just makes it easier to stay on target. It's
+  only the feel, on your screen: the server still decides every hit from where you actually shot.
+</p>
+<pre data-lang="ts" data-file="src/main.ts">
+function aimSlowdown(myTeam: number): number {
+  player.eye(eye);
+  player.aimDir(dir);
+  for (const t of targets) {
+    if (!t.alive || t.team === myTeam) continue;
+    toTarget.set(t.x - eye.x, t.y + t.height * 0.55 - eye.y, t.z - eye.z);
+    const d = toTarget.length();
+    if (d &lt; 0.5 || d > 70) continue;
+    const angle = Math.acos(Math.max(-1, Math.min(1, toTarget.dot(dir) / d)));
+    if (angle &lt; Math.atan2(0.7, d)) return 0.55; // the crosshair is within about a body width of them
+  }
+  return 1;
+}
+</pre>
+<p>
+  Controllers can also rumble, through <code>vibrationActuator.playEffect('dual-rumble', …)</code>: one buzz when
+  you fire, another when you eliminate someone, and a heavier one when you're out. There's an off switch in Settings.
+</p>
+
+<h2>Touch screens</h2>
+<p>
+  Phones have no mouse to lock and no keys. The on-screen controls follow conventions players already know from
+  mobile shooters:
+</p>
+<ul>
+  <li><strong>A floating stick:</strong> put your left thumb down anywhere on the left half and the stick appears there. Push well past its ring to sprint.</li>
+  <li><strong>Drag to aim:</strong> drag anywhere on the right half. A finger moved some number of pixels turns you as far as the mouse moving that many counts, so the same sensitivity setting works for both.</li>
+  <li><strong>Buttons round Fire:</strong> jump, crouch, lie down and reload sit around the fire button, and you can keep aiming by dragging on Fire itself.</li>
+</ul>
+<p>
+  It's built on <strong>pointer events</strong> (<code>pointerdown</code>, <code>pointermove</code>,
+  <code>pointerup</code>), which cover touch, pen and mouse alike, so it also works in a desktop browser's phone
+  emulation. Each finger has its own <code>pointerId</code>, which is how one thumb can move while the other aims.
+  The controls hide while a controller is connected.
+</p>
+
+<h2>Testing input without hands</h2>
+<p>
+  Because the deadzone, curve, boost and button logic are pure functions that take plain objects,
+  <code>npm run test:input</code> runs them in Node with fake controllers: “inside the deadzone is still”, “half tilt
+  turns about a quarter as fast”, “a tap of B crouches”, “holding B lies down”, “a press counts once, not every frame
+  it is held”. Input bugs are miserable to reproduce by hand, so this pays for itself quickly.
+</p>

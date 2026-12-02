@@ -1,0 +1,103 @@
+<h1>Testing and shipping</h1>
+<p class="lede">
+  A multiplayer game has a nasty property: most of its bugs only show up with two or more people, on real
+  networks, in the middle of a fight. Splat Arena's answer is to make the server, the rules and even the players
+  runnable without a browser, so a computer can play the game on every change.
+</p>
+
+<h2>What the tests check</h2>
+<table>
+  <thead><tr><th>Command</th><th>What it proves</th></tr></thead>
+  <tbody>
+    <tr><td><code>npm run test:codec</code></td><td>Every binary message encodes and decodes back to the same thing, within the intended rounding.</td></tr>
+    <tr><td><code>npm run test:input</code></td><td>Deadzones, response curves, tap-or-hold buttons and menu navigation, with fake controllers.</td></tr>
+    <tr><td><code>npm run test:maps</code></td><td>For every field: bunkers inside the lines, start positions clear, halves mirrored, paint stops on every shape where it's drawn, players are pushed out, bots can path from end to end, an out player can walk off from anywhere. Also: bounce odds, lying-down hitboxes, and the field vote rules.</td></tr>
+    <tr><td><code>npm run test:server</code></td><td>Starts real servers and plays real points with fake players (below).</td></tr>
+    <tr><td><code>npm run check:assets</code>, <code>check:models</code></td><td>The committed 3D models still match their build scripts and rules.</td></tr>
+    <tr><td><code>npm run typecheck</code></td><td>Client, server, shared code and scripts all agree on every type, including every network message.</td></tr>
+  </tbody>
+</table>
+
+<h2>Fake players over real sockets</h2>
+<p>
+  <code>server/test-client.ts</code> is a player with no screen. It joins over a real WebSocket, sends real binary
+  input frames, predicts its own movement with the same code the browser uses, and interpolates other players the
+  same way. The smoke test uses these to play the game:
+</p>
+<ol>
+  <li><strong>Rules:</strong> two players join, the countdown runs, Red shoots Blue, the server reports the hit, Red wins the point, the next point starts.</li>
+  <li><strong>Lag compensation:</strong> a shooter with 150 ms of fake lag shoots a target walking across in front of them, aiming where their delayed view shows it. With compensation on it hits; with it off, the same shot misses.</li>
+  <li><strong>Bots:</strong> bots fill both teams, leave their start boxes and play the point out; a second human takes a bot's place.</li>
+  <li><strong>Data channel:</strong> a WebRTC channel opens, snapshots arrive on it, and with 5% packet loss each way the player's movement still matches the server exactly.</li>
+  <li><strong>Voice:</strong> without a media server the game runs unchanged; with one, players get signed short-lived tokens, rate-limited.</li>
+</ol>
+<div class="note why">
+  <span class="tag">Test the property, not the implementation</span>
+  <p>
+    “A shot that hits on the shooter's screen hits on the server” is the promise lag compensation makes. The test
+    checks exactly that, end to end, and checks that turning the feature off breaks it. It would still pass if the
+    rewind code were rewritten completely, and it would catch any change that broke the promise.
+  </p>
+</div>
+
+<h2>Continuous integration</h2>
+<p>
+  Every pull request runs two jobs on GitHub Actions. The first installs, typechecks, checks the models, builds,
+  and runs every test above. The second builds the production Docker image and tests <em>it</em>: starts the
+  container, waits for <code>/healthz</code>, checks the website is served with the right cache headers, plays a
+  point against it with a data channel, and checks it shuts down cleanly when asked to stop.
+</p>
+<pre data-lang="yaml" data-file=".github/workflows/ci.yml">
+- name: A point plays out against the container, and a data channel opens to it
+  run: SERVER_URL=ws://localhost:8080 SERVER_RTC=1 npm run test:server
+
+- name: Stops cleanly on SIGTERM
+  run: |
+    docker stop -t 10 game
+    docker logs game 2>&1 | grep -q "SIGTERM: shutting down"
+    test "$(docker inspect game --format '{{.State.ExitCode}}')" = "0"
+</pre>
+
+<h2>One container for everything</h2>
+<p>
+  The <code>Dockerfile</code> builds in two stages. The first installs every dependency and builds the website (Vite)
+  and the server (bundled into one file). The second starts from a clean Node image, installs only what the server
+  needs at runtime (<code>ws</code> and <code>node-datachannel</code>), and copies in the two builds. The same Node
+  process serves the website and accepts WebSocket upgrades on one port, so there's no CORS to configure and one
+  thing to deploy.
+</p>
+<ul>
+  <li><strong>Cache headers:</strong> Vite puts a content hash in every asset file name, so those are cached for a year (<code>immutable</code>); <code>index.html</code> is never cached, so a new deploy is picked up on the next load.</li>
+  <li><strong>Health check:</strong> <code>GET /healthz</code> answers while the server is up, for the container platform to watch.</li>
+  <li><strong>Clean shutdown:</strong> the server catches <code>SIGTERM</code>, tells players, and exits. The <code>CMD</code> uses exec form so the signal reaches Node directly instead of a shell.</li>
+  <li><strong>Secrets</strong> (voice keys, allowed origins) come from environment variables; only a <code>.env.example</code> with placeholders is in the repo.</li>
+</ul>
+
+<h2>Deploying on every merge</h2>
+<p>
+  The live game runs on Fly.io. A second workflow waits for CI to pass on <code>main</code>, then deploys that exact
+  commit and checks the live site answers. It's a separate workflow, not a job in CI, for a subtle reason: CI cancels
+  older runs when a newer push arrives, and you never want a deploy cancelled halfway. The deploy workflow queues
+  instead.
+</p>
+<p>
+  The machine stops itself when nobody is connected and starts on the next visit. For a hobby game that's most of
+  the hosting bill saved, at the cost of a couple of seconds on the first load after a quiet spell.
+</p>
+
+<div class="note gotcha">
+  <span class="tag">UDP needs its own door</span>
+  <p>
+    The WebRTC data channel needs a UDP port open to the internet, which plain HTTP hosting doesn't give you. The
+    server multiplexes every player's channel over one UDP port, so the platform only has to open one, and the game
+    falls back to the WebSocket wherever UDP is blocked. Design the fallback first.
+  </p>
+</div>
+
+<h2>The workflow around the code</h2>
+<ul>
+  <li>One issue per branch, one pull request per feature, each saying which issue it closes.</li>
+  <li>Typecheck, build and test locally before opening a pull request; CI runs the same and more.</li>
+  <li>The repository is public, so every diff is checked for secrets, personal data and machine-specific paths before it's committed.</li>
+  <li>This guide is built by <code>npm run guide</code> and published to GitHub Pages by its own workflow whenever <code>guide/</code> changes on <code>main</code>.</li>
+</ul>
