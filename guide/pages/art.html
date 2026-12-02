@@ -1,0 +1,240 @@
+<h1>Models and animation</h1>
+<p class="lede">
+  Every 3D model in Splat Arena is made by the project itself: simple ones from TypeScript, detailed ones from
+  Python scripts that drive Blender with no window open, and one character from an image-to-3D tool, fitted to the
+  game's skeleton by a script. All of them end up as small, compressed glTF files.
+</p>
+
+<h2>glTF: the format everything ends up in</h2>
+<p>
+  <strong>glTF</strong> (and its single-file binary form, <code>.glb</code>) is often called “the JPEG of 3D”. It
+  holds meshes, materials, a node tree, skeletons and animations, in a layout the GPU can use almost directly.
+  three.js loads it with <code>GLTFLoader</code>. Two extensions make the files small:
+</p>
+<ul>
+  <li><strong>Quantization</strong> stores positions and normals as 16-bit or 8-bit integers instead of 32-bit floats.</li>
+  <li><strong>Meshopt compression</strong> reorders and packs the data so it compresses well; the browser decodes it with a tiny WebAssembly module (<code>MeshoptDecoder</code>, shipped with three.js).</li>
+</ul>
+<p>
+  The game's models add up to about 1 MB. If any of them fails to load, <code>src/models.ts</code> falls back to
+  shapes drawn from code, so a missing file never stops anyone playing.
+</p>
+
+<h2>Route 1: models from code</h2>
+<p>
+  The marker is built in <code>scripts/build-assets.ts</code> from three.js's geometry builders, run in Node:
+  cylinders for the barrel, boxes for the grip, a lathe for the hopper. Pieces are merged per material (fewer
+  meshes = fewer draw calls), written as glTF with <strong>glTF Transform</strong>, then welded, de-duplicated and
+  compressed.
+</p>
+<pre data-lang="ts" data-file="scripts/build-assets.ts">
+/** collects geometry per material, then becomes one glTF mesh with a primitive per material */
+class Part {
+  private byMat = new Map<string, THREE.BufferGeometry[]>();
+
+  add(mat: string, geo: THREE.BufferGeometry, pos = [0, 0, 0], rot = [0, 0, 0], scale = [1, 1, 1]): this {
+    const g = (geo.index ? geo.toNonIndexed() : geo.clone()).deleteAttribute('uv');
+    g.applyMatrix4(new THREE.Matrix4().compose(
+      new THREE.Vector3(...pos), new THREE.Quaternion().setFromEuler(new THREE.Euler(...rot)), new THREE.Vector3(...scale),
+    ));
+    if (!this.byMat.has(mat)) this.byMat.set(mat, []);
+    this.byMat.get(mat)!.push(g);
+    return this;
+  }
+  // toNode(): merge each material's pieces into one primitive and add it to the glTF document
+}
+</pre>
+<p>
+  The script is the source of truth: the committed <code>.glb</code> is just its output. CI rebuilds it into a
+  temporary folder and compares what matters (node names, triangle counts, materials, bounds) with the committed
+  file, so the two can never drift apart. It compares structure rather than bytes, because floating-point rounding
+  differs slightly between Node versions.
+</p>
+
+<h2>Route 2: Blender, driven by scripts</h2>
+<p>
+  Code is a clumsy way to sculpt an inflatable bunker or a person. Blender is the right tool, but a
+  <code>.blend</code> file is a binary blob that's hard to review in a pull request. The compromise: most
+  Blender-made models are <em>Python build scripts</em> (<code>art/bunkers.py</code>, <code>art/player.py</code>,
+  <code>art/pump-marker.py</code>) that construct the model step by step. One command runs Blender headless on each,
+  exports glTF, compresses it, and checks it against rules in <code>art/models.json</code>:
+</p>
+<pre data-lang="powershell">
+npm run assets:blender            # every model in art/models.json
+npm run assets:blender -- pump    # just the ones whose name contains "pump"
+npm run check:models              # CI: the committed files have the nodes, clips and budgets the game needs
+</pre>
+<p>
+  Each model's rules list the node names the game looks up, the animations it needs, and a triangle and file-size
+  budget. CI checks the committed files against those rules without needing Blender installed.
+</p>
+
+<div class="note idea">
+  <span class="tag">Naming is the contract</span>
+  <p>
+    Code and art meet at names. The game finds the marker's barrel tip by looking for a node called
+    <code>muzzle</code>, bends the figure's <code>torso</code> and <code>head</code> nodes when you aim up and down,
+    and recolours any material called <code>team</code> or <code>accent</code>. As long as an artist keeps those
+    names, they can rebuild a model from scratch and the game won't notice.
+  </p>
+</div>
+
+<h3>One model, many colours</h3>
+<p>
+  There's one player figure for both teams. When a player appears, the game clones it and gives the material named
+  <code>team</code> its own copy in red or blue. Everything else (skin, trousers, mask) stays shared between all
+  players.
+</p>
+<pre data-lang="ts" data-file="src/models.ts">
+/** give every material called `name` in this object its own copy in `color` ("team", "accent") */
+export function paintMaterial(root: THREE.Object3D, name: string, color: number): void {
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    const next = mats.map((m) => {
+      if (m.name !== name) return m;           // shared: skin, trousers, mask...
+      const c = (m as THREE.MeshStandardMaterial).clone();
+      c.color.setHex(color);                   // this player's own jersey colour
+      return c;
+    });
+    mesh.material = Array.isArray(mesh.material) ? next : next[0];
+  });
+}
+</pre>
+
+<h2>Skeletons and animation</h2>
+<p>
+  A character is animated by a <strong>skeleton</strong>: a tree of joints (bones), each rotating relative to its
+  parent. There are two ways to attach a body to it:
+</p>
+<ul>
+  <li>
+    <strong>Segmented</strong>, like an action figure: each body part is its own rigid mesh, parented to a joint.
+    Turn the elbow joint and the forearm mesh turns with it. Simple, cheap, and the joints can show (a chunky
+    cartoon style hides that well). Splat Arena's built-in figure works this way: <code>art/player.py</code> puts
+    each part in a child mesh called <code>&lt;joint&gt;_mesh</code>.
+  </li>
+  <li>
+    <strong>Skinned</strong>: one continuous mesh where each vertex is tied to one or more bones with weights, so
+    the skin stretches smoothly round a bent elbow. This is how most game characters work, and how the generated
+    character below is built.
+  </li>
+</ul>
+<p>
+  Either way, an <strong>animation clip</strong> is just a list of <em>tracks</em>: “this joint's rotation at these
+  times”, so one set of clips can drive both kinds. Splat Arena's rig is small, 13 joints, and it's defined in code,
+  in one file both the Blender script and the game read:
+</p>
+<pre data-lang="ts" data-file="scripts/player-rig.ts">
+/** every joint: its parent and where it sits in its parent (its rest pose has no rotation) */
+export const BONES: Record<string, { parent: string | null; at: V3 }> = {
+  player:    { parent: null,        at: [0, 0, 0] },
+  hips:      { parent: 'player',    at: [0, HIP_Y, 0] },
+  torso:     { parent: 'hips',      at: [0, 0.08, 0] },
+  head:      { parent: 'torso',     at: [0, 0.56, 0] },
+  shoulderR: { parent: 'torso',     at: [0.235, 0.46, 0] },
+  elbowR:    { parent: 'shoulderR', at: [0, -0.27, 0] },
+  // ... the left arm, both legs ...
+  gun:       { parent: 'torso',     at: [0.08, 0.2, -0.3] },
+};
+</pre>
+
+<h3>Animations written as maths</h3>
+<p>
+  The animations aren't captured from an actor or keyed by hand. Each one is a function from time to a pose,
+  sampled into keyframes when the model is exported. A run cycle is a sine wave: thighs swing opposite each other,
+  knees bend only on the forward swing, and the hips bob twice per cycle.
+</p>
+<pre data-lang="ts" data-file="scripts/player-rig.ts">
+run: {
+  length: 0.66, frames: 17, pose: (t) => {
+    const ph = (t / 0.66) * Math.PI * 2;
+    const s = sin(ph);
+    const knee = (x: number) => -(0.25 + 1.1 * Math.max(0, sin(x)));
+    return {
+      hipY: HIP_Y - 0.06 + 0.035 * Math.abs(sin(ph)),   // bob: twice per stride
+      rot: {
+        ...HOLD,                                          // arms keep holding the marker
+        torso: [-0.22, 0.08 * s, 0], head: [0.16, -0.08 * s, 0],
+        thighL: [0.75 * s, 0, 0], thighR: [-0.75 * s, 0, 0],
+        kneeL: [knee(ph + Math.PI / 2 + Math.PI), 0, 0], kneeR: [knee(ph + Math.PI / 2), 0, 0],
+      },
+    };
+  },
+},
+</pre>
+<p>
+  That's crude next to motion capture, but it's tiny, it's easy to tweak by changing a number, and with chunky
+  proportions and ink outlines it reads well at game distance. The clips are: <code>idle</code>, <code>run</code>,
+  <code>crouch</code>, <code>crouchMove</code>, <code>shoot</code>, <code>out</code> (marker held up) and
+  <code>outWalk</code>.
+</p>
+
+<h3>Playing them: crossfades, layers and procedural touches</h3>
+<p>
+  In the game, three's <code>AnimationMixer</code> plays the clips. Each frame the avatar works out a state from
+  what the network says (speed, crouching, alive) and crossfades to the matching clip over 0.2 s. Three extra
+  techniques make it feel alive:
+</p>
+<ul>
+  <li><strong>Speed-matched playback.</strong> The run clip's <code>timeScale</code> follows how fast the player is actually moving, so feet don't slide.</li>
+  <li><strong>An additive layer.</strong> The <code>shoot</code> kick is converted to an <em>additive</em> clip: instead of replacing the pose, it adds its small recoil on top of whatever's playing, so you can fire while running, crouching or standing with one clip.</li>
+  <li><strong>Procedural aim.</strong> After the mixer has posed the skeleton, the code bends the torso and head by the player's aim pitch. No “aim up” animation needed.</li>
+</ul>
+<pre data-lang="ts" data-file="src/avatars.ts">
+for (const clip of body.clips) {
+  if (clip.name === 'shoot') {
+    const add = THREE.AnimationUtils.makeClipAdditive(clip.clone()); // relative to its first frame
+    this.shoot = this.mixer.clipAction(add);
+    this.shoot.blendMode = THREE.AdditiveAnimationBlendMode;
+    this.shoot.setLoop(THREE.LoopOnce, 1);
+  } else {
+    this.actions.set(clip.name, this.mixer.clipAction(clip));
+  }
+}
+
+// every frame:
+const state = !alive ? 'out' : crouched ? (this.speed > 0.6 ? 'crouchMove' : 'crouch') : this.speed > 1 ? 'run' : 'idle';
+if (state !== this.state) this.play(state, 0.2);          // crossfade over 0.2 s
+run.timeScale = Math.max(0.6, Math.min(1.4, this.speed / 6.5)); // feet match the ground
+this.mixer.update(dt);
+// aim up/down: bend at the waist and neck on top of whatever the animation did
+this.torso.rotation.x += pitch * 0.55;
+this.head.rotation.x += pitch * 0.4;
+</pre>
+<div class="note gotcha">
+  <span class="tag">Cloning a skinned model</span>
+  <p>
+    <code>model.clone()</code> on a skinned mesh gives you a copy that still points at the <em>original's</em>
+    bones, so every clone moves together. Use <code>SkeletonUtils.clone()</code> from three's addons, which rebuilds
+    the skeleton for the copy.
+  </p>
+</div>
+
+<h2>Route 3: a generated character, fitted by a script</h2>
+<p>
+  The newest route: draw a character concept (front and back), run it through an image-to-3D tool to get a mesh,
+  and let <code>scripts/character-assets.ts</code> turn that raw mesh into a game figure:
+</p>
+<ol>
+  <li>Turn and scale it into the game's axes: metres, Y up, facing -Z, feet on the ground, 1.8 m tall.</li>
+  <li>Skin it to the player rig: each vertex follows its nearest bones, weighted by distance.</li>
+  <li>Colour it from the concept drawings: each triangle takes the colour of the drawing where it lies, snapped to a small palette. Each palette colour becomes a material, so <code>team</code> and <code>accent</code> still recolour.</li>
+  <li>Put the arms down, because the rig's animations start from arms hanging.</li>
+  <li>Simplify it to a triangle budget, keeping the edges between colours.</li>
+  <li>Write a <code>.glb</code> with the shared rig, the marker and every animation, with this body in place of the built-in one.</li>
+</ol>
+<p>
+  Because every character shares one skeleton and one set of clips, a new character costs a body and nothing else.
+  Characters are look-only: everyone has the same hitbox, speed and marker, which keeps the game fair.
+</p>
+
+<h2>Themes: same shapes, different looks</h2>
+<p>
+  The fields share a small set of collision shapes (box, can, prism, log, taper, shaped wall, orb). How each is
+  <em>drawn</em> is up to the field's theme: on the Halloween field a cylinder is a jack-o'-lantern, at Christmas a
+  cone is a decorated tree, on the moon an orb is a planet. The rule that keeps this honest: the drawn shape must
+  fill its collision shape, and anything that sticks out (a stem, a star on top) has to be small. Paint and players
+  only ever collide with the shapes in <code>shared/field.ts</code>.
+</p>

@@ -1,0 +1,54 @@
+name: Guide
+
+# Builds the developer guide (guide/, scripts/build-guide.ts) and publishes it to GitHub Pages.
+# Runs when the guide changes on main, or by hand. Pull requests only build it, to catch mistakes.
+on:
+  push:
+    branches: [main]
+    paths: ['guide/**', 'scripts/build-guide.ts', '.github/workflows/guide.yml']
+  pull_request:
+    paths: ['guide/**', 'scripts/build-guide.ts', '.github/workflows/guide.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guide-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build the guide
+        run: npm run guide
+
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
+        with:
+          path: dist-guide
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

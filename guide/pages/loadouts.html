@@ -1,0 +1,218 @@
+<h1>Designing a loadout system</h1>
+<p class="lede">
+  Many shooters let you dress your player (mask, jersey, pants, gloves, a harness of pods) and build your marker
+  from parts: a body, a barrel, a hopper, a tank, maybe parts you find or unlock. Splat Arena doesn't have this
+  yet. This chapter is a design study: the patterns games commonly use for it, and how each one would fit into this
+  codebase.
+</p>
+
+<div class="note idea">
+  <span class="tag">Not built yet</span>
+  <p>
+    Everything below is a proposal, written to teach the patterns. Where it says “would”, there's no code for it in
+    the repository yet. The pieces it builds on (named nodes, recolourable materials, a shared rig, server-held
+    firing rules) <em>are</em> real, and the chapter links to them.
+  </p>
+</div>
+
+<h2>First decision: looks, or stats?</h2>
+<p>
+  There are two very different kinds of customization, and mixing them up causes most of the trouble:
+</p>
+<table>
+  <thead><tr><th></th><th>Cosmetic (looks only)</th><th>Functional (changes play)</th></tr></thead>
+  <tbody>
+    <tr><td>Examples</td><td>mask shape, jersey colours and pattern, gloves, a different hopper model with the same capacity</td><td>a longer barrel that's more accurate, a bigger hopper, a lighter marker that lets you move faster</td></tr>
+    <tr><td>Who decides</td><td>each browser can draw what it likes</td><td>the server, always: it holds every shooter to the rules</td></tr>
+    <tr><td>Fairness</td><td>no effect</td><td>needs balancing, and a newcomer shouldn't face a wall of unlocked parts</td></tr>
+    <tr><td>Hitbox</td><td>must not change</td><td>must not change either</td></tr>
+  </tbody>
+</table>
+<p>
+  Splat Arena already takes the cosmetic road for characters: <a href="art.html">every character has the same hitbox,
+  speed and marker</a>. A good first loadout system would do the same, and keep functional parts as small, capped
+  trade-offs (more accuracy for a slower rate, say) rather than straight upgrades.
+</p>
+
+<h2>Describe gear as data</h2>
+<p>
+  Every item is a row of data: an id, the slot it fits, the model to draw, and, for functional parts, modifiers.
+  It would live in <code>shared/</code> next to the firing modes, with no DOM in it, so the server can validate
+  loadouts and the browser can draw them from the same table.
+</p>
+<pre data-lang="ts">
+// shared/gear.ts (proposed)
+export type GearSlot =
+  | 'mask' | 'jersey' | 'pants' | 'gloves' | 'headwear' | 'harness'   // on the body
+  | 'body' | 'barrel' | 'hopper' | 'tank' | 'grip';                  // on the marker
+
+export interface GearItem {
+  id: string;            // 'barrel-long', 'mask-visor', ...
+  slot: GearSlot;
+  name: string;          // shown in the locker
+  model: string;         // public/models/gear/&lt;model&gt;.glb, or a mesh inside a shared file
+  /** marker parts only: how this part changes the rules (see "Stats" below) */
+  mods?: Partial&lt;{ spread: number; rate: number; capacity: number; moveSpeed: number }&gt;;
+}
+
+/** what one player has on: one item id per slot, plus their colours */
+export interface Loadout {
+  gear: Partial&lt;Record&lt;GearSlot, string&gt;&gt;;
+  colors: { primary: number; secondary: number; accent: number };
+}
+</pre>
+
+<h2>Sockets and slots: how parts snap together</h2>
+<p>
+  The standard way to assemble models from parts is with <strong>named empty nodes</strong> in the model files.
+  An empty node has a position and rotation but no mesh. It marks a place where something attaches. Two kinds are
+  common enough to have names in most engines:
+</p>
+<ul>
+  <li><strong>A slot</strong> is where a swappable part goes. The marker body has a <code>slot_barrel</code> at the front of its breech and a <code>slot_hopper</code> on its feed neck. Every barrel model has its origin where it meets the body, so attaching is just “make the barrel a child of the slot”.</li>
+  <li><strong>A socket</strong> is a point other code needs to know about: <code>socket_muzzle</code> at the barrel tip (where paint leaves and the muzzle effect plays), <code>socket_hand</code> on the grip. Because the barrel is now swappable, the muzzle socket belongs on the <em>barrel</em> model, so a longer barrel moves it.</li>
+  <li>A third convention covers <strong>moving parts</strong>: <code>anim_trigger</code> or <code>anim_lid</code> marks a node the game animates in code (the trigger pulled back as you fire, the hopper lid flipping open as you reload).</li>
+</ul>
+<p>
+  Splat Arena already works this way in a small form: the marker model has a <code>muzzle</code> empty at the
+  barrel tip, the player figure has a <code>gun</code> joint, and the game looks both up by name. A loadout system
+  is the same idea with more names.
+</p>
+<pre data-lang="ts">
+// src/gear.ts (proposed): build one marker from its parts
+function assembleMarker(models: GearModels, loadout: Loadout): THREE.Group {
+  const marker = new THREE.Group();
+  const body = models.get(loadout.gear.body ?? 'body-standard')!.clone();
+  marker.add(body);
+  for (const slot of ['barrel', 'hopper', 'tank', 'grip'] as const) {
+    const id = loadout.gear[slot];
+    if (!id) continue;
+    const mount = body.getObjectByName(`slot_${slot}`);  // an empty node in the body model
+    if (!mount) continue;                                // this body has no such slot: skip, don't crash
+    mount.add(models.get(id)!.clone());                  // the part's origin is its mounting point
+  }
+  paintMaterial(marker, 'primary', loadout.colors.primary); // the same recolouring the team jersey uses
+  paintMaterial(marker, 'accent', loadout.colors.accent);
+  return marker;
+}
+
+// the muzzle moves with the barrel, so look it up after assembly
+const muzzle = marker.getObjectByName('socket_muzzle');
+</pre>
+<div class="note gotcha">
+  <span class="tag">Make the build scripts enforce the contract</span>
+  <p>
+    The repo's model checks (<code>art/models.json</code>, <code>scripts/model-rules.ts</code>) already fail CI if
+    a model is missing a node the game needs. Gear would add one rule per slot: every barrel must have a
+    <code>socket_muzzle</code>, every body must have <code>slot_barrel</code> and <code>slot_hopper</code>. A part
+    that's missing its socket then fails in CI, not in the middle of a match.
+  </p>
+</div>
+
+<h2>Clothes on a skinned body</h2>
+<p>
+  Marker parts are rigid, so parenting them to a node is enough. Clothes bend with the body, so they're attached
+  differently. The common approach: model every wearable as its own <strong>skinned mesh, weighted to the same
+  skeleton</strong> as the body. They all live in one file (or several files sharing bone names). Putting on a
+  mask means showing the mask's mesh and hiding the others in that slot; the animation mixer moves every visible
+  mesh together, because they all follow the same bones.
+</p>
+<ul>
+  <li><strong>Name meshes by slot:</strong> <code>mask_visor</code>, <code>mask_full</code>, <code>jersey_loose</code>… The figure already does this for characters (<code>head_&lt;id&gt;</code>, <code>torso_&lt;id&gt;</code>), so a mask slot is the same lookup.</li>
+  <li><strong>Hide what's covered:</strong> a full mask hides the head underneath (no skin poking through), a long-sleeved jersey hides the forearms. Each item lists the body parts it hides.</li>
+  <li><strong>Colour by material name:</strong> a jersey model has <code>primary</code>, <code>secondary</code> and <code>trim</code> materials, recoloured per player exactly like <code>team</code> and <code>accent</code> are today. Patterns can be a greyscale mask texture tinted by those colours, so one texture serves every colourway.</li>
+  <li><strong>Team colours still have to read:</strong> in a team game, players must tell friend from foe at a glance. Keep a team-coloured part that the loadout can't change (arm bands, the jersey's main panel), or let the loadout pick only within the team's palette.</li>
+</ul>
+
+<h3>Secondary motion</h3>
+<p>
+  Gear that dangles (pod straps, a loose jersey hem, a headband tail) looks stiff if it's glued to the body. A cheap
+  fix is a short chain of extra bones driven by a <strong>damped spring</strong> instead of the animation: each frame,
+  each bone is pulled toward where the animation would put it, overshoots a little, and settles.
+</p>
+<pre data-lang="ts">
+// a damped spring for one dangling bone (any number of these is cheap)
+const STIFFNESS = 120; // how hard it's pulled back toward the animated pose
+const DAMPING = 14;    // how quickly it stops wobbling
+function springStep(s: { pos: THREE.Vector3; vel: THREE.Vector3 }, target: THREE.Vector3, dt: number) {
+  const ax = (target.x - s.pos.x) * STIFFNESS - s.vel.x * DAMPING;
+  const ay = (target.y - s.pos.y) * STIFFNESS - s.vel.y * DAMPING;
+  const az = (target.z - s.pos.z) * STIFFNESS - s.vel.z * DAMPING;
+  s.vel.x += ax * dt; s.vel.y += ay * dt; s.vel.z += az * dt;    // semi-implicit Euler, as in Physics
+  s.pos.x += s.vel.x * dt; s.pos.y += s.vel.y * dt; s.pos.z += s.vel.z * dt;
+}
+</pre>
+
+<h2>Stats: parts that change the rules</h2>
+<p>
+  If parts change how the marker plays, the server has to know each player's loadout and enforce it, the same way it
+  already holds every shooter to their firing mode's rate (<code>MODE_RULES</code> in <code>shared/fire.ts</code>).
+  The cleanest design: compute one set of rules from the mode and the parts, in shared code, so the browser
+  (for feel), the server (for truth) and the bots all use the same numbers.
+</p>
+<pre data-lang="ts">
+// shared/gear.ts (proposed): the mode's rules, adjusted by the parts, within hard limits
+export function markerRules(mode: FireMode, loadout: Loadout): MarkerRules {
+  const base = MODE_RULES[mode];
+  let spread = BASE_SPREAD, interval = base.interval, capacity = base.hopper; // spread: aim scatter, radians
+  for (const id of Object.values(loadout.gear)) {
+    const m = GEAR[id]?.mods;
+    if (!m) continue;
+    if (m.spread) spread *= m.spread;        // multiply: order doesn't matter
+    if (m.rate) interval /= m.rate;
+    if (m.capacity) capacity += m.capacity;  // add: flat bonuses
+  }
+  return {
+    spread: clamp(spread, 0.01, 0.03),       // caps keep any combination fair
+    interval: clamp(interval, base.interval * 0.9, base.interval * 1.25),
+    capacity: clamp(capacity, 10, 200),
+  };
+}
+</pre>
+<ul>
+  <li><strong>Send the loadout once:</strong> item ids go in the <code>join</code> message (a few dozen bytes of JSON). Every browser builds every player's look from the ids. Nothing about gear goes in the 20-a-second snapshots.</li>
+  <li><strong>Validate it on the server:</strong> unknown ids are dropped, one item per slot, and only items this player has unlocked.</li>
+  <li><strong>Keep hitboxes identical:</strong> a bulky mask or a big hopper is drawn bigger, but the capsule the server tests against never changes.</li>
+  <li><strong>Prefer side-grades:</strong> a long barrel trades a slower rate for less spread; a big hopper trades move speed for capacity. Every part should be someone's favourite.</li>
+</ul>
+
+<h2>Parts you find</h2>
+<p>
+  “Find parts and modify your marker” adds an economy: drops, an inventory, unlocks. The game-side mechanics are
+  straightforward; the infrastructure is the real work.
+</p>
+<ul>
+  <li><strong>Drop tables:</strong> each source (finishing a match, winning a point, a daily reward) has a weighted list of items. Rolling one is a weighted random pick. Roll on the server, never in the browser.</li>
+  <li><strong>Rarity:</strong> a tier on each item that sets its drop weight and how it's shown. For fairness, keep rarity cosmetic (special colours, patterns) or keep rare functional parts as side-grades.</li>
+  <li><strong>Persistence:</strong> an inventory has to outlive the browser tab and can't be stored where the player can edit it. That means accounts and a database: the biggest change this would make to Splat Arena, which today has no logins and keeps only settings in <code>localStorage</code>.</li>
+  <li><strong>A cheap first step:</strong> make everything unlocked and store the chosen loadout in <code>localStorage</code>. That ships the whole visual system, gets players customizing, and leaves accounts for later.</li>
+</ul>
+
+<h2>Animation for gear</h2>
+<p>
+  More gear tends to mean more animations: reloading different hoppers, a pump stroke, a different stance for a
+  heavier marker. A few patterns keep that manageable:
+</p>
+<ul>
+  <li><strong>Layers:</strong> a full-body clip (run, crouch, slide) underneath, an upper-body or additive clip on top (fire, reload). Splat Arena already plays its <code>shoot</code> kick as an additive layer.</li>
+  <li><strong>Mirrored variants:</strong> a left-handed or left-shoulder version of a clip is the right-handed one with left and right bones swapped and some rotations negated. Generate it rather than animating it twice.</li>
+  <li><strong>Events:</strong> clips carry named markers at times (“foot down” at 0.2 s, “lid open” at 0.35 s) so sounds and effects line up with the motion, wherever the clip is played from.</li>
+  <li><strong>Start, loop, end:</strong> actions like a slide or a prone crawl split into an entry clip, a looping middle and an exit, so they can last as long as the player holds the button.</li>
+  <li><strong>Root motion:</strong> for moves where the body travels (a dive, a slide), the clip can carry the hips' travel over the ground, so the feet don't skate. In a server-authoritative game the server still decides where you go; the clip's motion is matched to the server's movement curve, not the other way round.</li>
+</ul>
+
+<h2>Keeping it fast</h2>
+<ul>
+  <li><strong>Draw calls add up:</strong> a marker of six parts with three materials each is up to 18 draw calls, times twelve players. After assembling a marker, merge its static parts by material into one mesh each (<code>mergeGeometries</code>), and cache the result by loadout, since many players share one.</li>
+  <li><strong>Load on demand:</strong> load only the parts someone in the match is wearing, not the whole catalogue.</li>
+  <li><strong>Budgets per slot:</strong> a triangle and file-size budget for each kind of part, checked in CI, exactly like the existing model rules.</li>
+</ul>
+
+<h2>How it would land, one pull request at a time</h2>
+<ol>
+  <li>Data only: <code>shared/gear.ts</code> with a handful of cosmetic items, a <code>Loadout</code> in the join message, server validation. Tests: unknown ids dropped, one per slot.</li>
+  <li>Marker parts: split the marker into a body, barrel and hopper with <code>slot_</code> and <code>socket_</code> nodes; assemble it in the game; model rules for the new names.</li>
+  <li>A locker screen in the menu: rotate the figure, pick per slot, pick colours, saved in <code>localStorage</code>.</li>
+  <li>Body gear: masks and jerseys as skinned meshes on the shared rig.</li>
+  <li>Only then, if wanted: functional modifiers through <code>markerRules</code>, and accounts for unlocks.</li>
+</ol>

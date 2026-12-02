@@ -1,0 +1,197 @@
+<h1>Bots</h1>
+<p class="lede">
+  When you play alone, the server fills both teams with bots, five a side by default. They run between bunkers,
+  hide, peek out to shoot, duck when paint flies past, and go for the buzzer when the other team is out. Good bots
+  aren't the ones that never miss; they're the ones that miss <em>believably</em>.
+</p>
+
+<h2>A bot is a player without a socket</h2>
+<p>
+  The most important design choice is the simplest: on the server, a bot is an ordinary player whose input comes
+  from a function instead of a network connection. It moves with the same <code>stepMovement</code>, its shots fly
+  through the same paintball simulation, and it gets eliminated by the same hit test. Browsers can't tell the
+  difference, and none of the rules needed a special case for bots. A human who's out can even take over a bot on
+  their team and carry on playing as it.
+</p>
+<p>
+  Each tick, the bot's brain gets what it may know (its own body, the other players it could see) and returns the
+  same thing a browser sends: forward/right, jump, crouch, sprint, a yaw and pitch, and maybe a shot.
+</p>
+
+<h2>Finding the way: a grid and A*</h2>
+<p>
+  To run from one bunker to another without walking into a third, a bot needs a map of where it can stand. When a
+  field loads, the server lays a grid of 0.5 m cells over it and marks every cell <em>open</em> or
+  <em>blocked</em>. A cell is blocked if a player standing there would overlap a bunker (with a little extra room).
+</p>
+
+<figure class="diagram">
+  <svg viewBox="0 0 760 260" role="img" aria-labelledby="nav-t">
+    <title id="nav-t">A grid of cells round two bunkers, with the A* path in steps and the straightened path after string pulling</title>
+    <g font-family="system-ui, sans-serif" font-size="13" fill="#221e29">
+      <rect x="20" y="20" width="720" height="200" fill="#f1ead8" stroke="#0b0a10" stroke-width="2"/>
+      <!-- bunkers -->
+      <rect x="260" y="40" width="70" height="120" fill="#ff8a1f" stroke="#0b0a10" stroke-width="3"/>
+      <circle cx="470" cy="150" r="42" fill="#2ee6ff" stroke="#0b0a10" stroke-width="3"/>
+      <!-- blocked margin -->
+      <rect x="244" y="24" width="102" height="152" fill="none" stroke="#0b0a10" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <circle cx="470" cy="150" r="58" fill="none" stroke="#0b0a10" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <!-- A* path: grid steps -->
+      <polyline points="70,120 110,120 150,140 190,170 230,190 270,195 310,195 350,190 390,170 410,130 430,90 470,70 510,70 550,80 590,100 630,110 680,110" fill="none" stroke="#b45cff" stroke-width="3" stroke-dasharray="2 5" stroke-linecap="round"/>
+      <!-- string pulled -->
+      <polyline points="70,120 235,190 395,180 430,88 680,110" fill="none" stroke="#c42222" stroke-width="4" stroke-linejoin="round"/>
+      <circle cx="70" cy="120" r="9" fill="#ffd23f" stroke="#0b0a10" stroke-width="3"/>
+      <circle cx="680" cy="110" r="9" fill="#8cff2e" stroke="#0b0a10" stroke-width="3"/>
+      <text x="40" y="246">● start</text>
+      <text x="120" y="246" fill="#8a38d6">┄ A* over the grid (8 directions)</text>
+      <text x="380" y="246" fill="#c42222">━ after string pulling</text>
+      <text x="580" y="246">dashed: too close to stand</text>
+    </g>
+  </svg>
+  <figcaption>The raw A* path zig-zags along grid cells. String pulling keeps only the corners it can't see past, so bots run in straight lines like people.</figcaption>
+</figure>
+
+<p>
+  <strong>A*</strong> (“A-star”) finds the shortest route over that grid. It's Dijkstra's algorithm with a hint:
+  always explore next the cell whose <em>distance so far + estimated distance left</em> is smallest. With a good
+  estimate (here, the diagonal distance to the goal, which never overestimates), it heads straight for the goal and
+  only spreads out when something's in the way. Two refinements make the path usable:
+</p>
+<ul>
+  <li><strong>No cutting corners:</strong> a diagonal step is only allowed if both cells beside it are open, so a bot never clips the corner of a bunker.</li>
+  <li><strong>String pulling:</strong> grid paths zig-zag. Afterwards, from each point, skip ahead to the furthest later point you can walk to in a straight line.</li>
+</ul>
+<pre data-lang="ts" data-file="server/bots.ts">
+/** A* over the grid (8-way), then string-pulled into as few straight legs as possible */
+findPath(ax: number, az: number, bx: number, bz: number) {
+  if (this.clearLine(ax, az, bx, bz)) return [{ x: bx, z: bz }]; // nothing in the way: just go
+  // ...
+  const h = (i: number) => {                 // estimate: diagonal distance on the grid
+    const dc = Math.abs((i % this.cols) - gc);
+    const dr = Math.abs(Math.floor(i / this.cols) - gr);
+    return Math.max(dc, dr) + 0.414 * Math.min(dc, dr);
+  };
+  g[start] = 0;
+  heap.push(start, h(start));
+  while (heap.size) {
+    const cur = heap.pop();                  // the most promising cell so far
+    if (cur === goal) break;
+    if (closed[cur]) continue;
+    closed[cur] = 1;
+    for (const [ni, nc, nr, dc, dr] of neighbours8(cur)) { // the 8 cells around, and the step to each
+      if (!this.open[ni] || closed[ni]) continue;
+      // no cutting corners past a blocked cell
+      if (dc &amp;&amp; dr &amp;&amp; (!this.open[cr * this.cols + nc] || !this.open[nr * this.cols + cc])) continue;
+      const ng = g[cur] + (dc &amp;&amp; dr ? 1.414 : 1);
+      if (ng &lt; g[ni]) { g[ni] = ng; from[ni] = cur; heap.push(ni, ng + h(ni)); }
+    }
+  }
+  // ...walk `from` back from the goal, then string-pull:
+  while (i &lt; cells.length) {
+    let j = cells.length - 1;
+    while (j > i &amp;&amp; !this.clearLine(px, pz, cells[j].x, cells[j].z)) j--;
+    out.push(cells[j]);
+    px = cells[j].x; pz = cells[j].z;
+    i = j + 1;
+  }
+  return out;
+}
+</pre>
+<div class="note why">
+  <span class="tag">Typed arrays for speed</span>
+  <p>
+    A 90 × 60 m field is about 22,000 cells, and a dozen bots path-find several times a second. The grid and A*'s
+    bookkeeping are <code>Uint8Array</code>, <code>Float32Array</code> and <code>Int32Array</code> indexed by cell
+    number, with a small binary heap. No objects per cell, so no garbage and no hash lookups.
+  </p>
+</div>
+
+<h2>Where to hide: cover spots</h2>
+<p>
+  When the grid is built, the server also scatters <strong>cover spots</strong> around every bunker that's tall
+  enough to hide behind: 16 points hugging its outline (8 round thin trees and barrels). Whether a spot is
+  <em>safe</em> isn't stored, because it depends on where the enemy is. It's checked when needed, with the same ray
+  test paintballs use: “could someone standing over there see a crouched head here?”
+</p>
+<p>Choosing the next spot is a weighted score, with a pinch of randomness so bots don't all make the same choice:</p>
+<pre data-lang="ts" data-file="server/bots.ts">
+for (const spot of this.nav.cover) {
+  if (claimedBySomeoneElse(spot)) continue;                // one bot per spot
+  const progress = (spot.x - me.x) * dirX;                  // how far it moves us up the field
+  const dist = Math.hypot(spot.x - me.x, spot.z - me.z);
+  if (dist &lt; 2 || dist > 16 || progress &lt; -1) continue;
+  // hidden: a crouched head at the spot can't be seen from where the enemy is
+  const hidden = traceWorld(enemy.x, STAND_HEIGHT - EYE_FROM_TOP, enemy.z, spot.x, CROUCH_HEIGHT - 0.1, spot.z) !== null;
+  const tooDeep = spot.x * dirX > field.halfL * 0.55;       // don't run into their start box
+  const score = progress * 1.2 - dist * 0.35 + (hidden ? 6 : 0) - (tooDeep ? 8 : 0) + Math.random() * 3;
+  if (score > bestScore) { bestScore = score; best = spot; }
+}
+</pre>
+<p>
+  This is <em>utility scoring</em>, a lightweight alternative to behaviour trees: list the options, give each a
+  number from a few weighted factors, pick the best. Tuning a bot becomes changing weights.
+</p>
+
+<h2>A small state machine</h2>
+<p>
+  The brain has two modes. In <strong>advance</strong> it runs along its path to the next spot, strafing and
+  shooting if it sees someone. In <strong>hold</strong> it crouches behind its bunker and alternates: pop up for a
+  second or so to shoot, then stay down a moment. If paint whizzes past, it's <em>suppressed</em>: it stays down
+  and doesn't peek. If an enemy gets close while it's in the open, it breaks off and looks for the nearest hidden
+  spot within 7 m. And when the server says to go for the objective (the other team is out, or it's running out of
+  time), it drops all that and runs straight for the buzzer or flag.
+</p>
+
+<h2>Aim that's good but beatable</h2>
+<p>
+  A bot knows exactly where you are, so perfect aim would be trivial and miserable to play against. Instead, its
+  aim is modelled on a person's, with a few numbers per skill level:
+</p>
+<table>
+  <thead><tr><th></th><th>Reaction</th><th>Aim error</th><th>Turn speed</th><th>Leads moving targets</th><th>Sight</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Easy</strong></td><td>0.75 s</td><td>3.4°</td><td>3 rad/s</td><td>20%</td><td>34 m</td></tr>
+    <tr><td><strong>Normal</strong></td><td>0.45 s</td><td>2.0°</td><td>5 rad/s</td><td>60%</td><td>42 m</td></tr>
+    <tr><td><strong>Hard</strong></td><td>0.25 s</td><td>1.0°</td><td>8 rad/s</td><td>90%</td><td>50 m</td></tr>
+  </tbody>
+</table>
+<ul>
+  <li><strong>Reaction:</strong> it doesn't fire until it has had a target in view for that long. You get a moment to get back into cover.</li>
+  <li><strong>Turn speed:</strong> its aim swings toward the target at a limited rate, so a sudden flank takes time to answer.</li>
+  <li><strong>Aim error:</strong> a random offset from a bell curve, re-rolled between bursts. Each new burst is a fresh guess, like a person correcting.</li>
+  <li><strong>Leading and drop:</strong> the paint is slow, so the bot uses <code>ballFlightTime</code> and <code>ballDrop</code> from the physics chapter to aim where you'll be and a little high, scaled by its lead skill.</li>
+  <li><strong>Spread:</strong> a little scatter on every ball, more while it's running.</li>
+</ul>
+<pre data-lang="ts" data-file="server/bots.ts">
+// slow paint: lead the target and aim up for the drop
+const flight = ballFlightTime(dist);
+const lx = targetPoint.x + (seen?.vx ?? 0) * flight * this.skill.lead;
+const lz = targetPoint.z + (seen?.vz ?? 0) * flight * this.skill.lead;
+const drop = ballDrop(flight);
+const ax = lx - me.x, az = lz - me.z;
+const ay = targetPoint.y + drop - eyeY;
+wantYaw = Math.atan2(-ax, -az) + this.aimOffset.yaw;            // + its current mistake
+wantPitch = Math.atan2(ay, Math.hypot(ax, az)) + this.aimOffset.pitch;
+this.yaw = approach(this.yaw, wantYaw, this.skill.turnRate * dt); // can't snap
+</pre>
+
+<h2>A different kind of pathfinding: walking off</h2>
+<p>
+  When anyone is eliminated, human or bot, they walk off the field with their marker up, by the shortest way round the
+  bunkers to the nearer side line. That uses a different technique: a <strong>distance map</strong> (often called a
+  flow field). Once per field, every grid square gets its walking distance to the waiting area, computed outward from
+  the side lines. From anywhere, you just step toward the neighbouring square with the smaller number.
+</p>
+<p>
+  A* is best for one trip to one goal. A distance map is best when <em>everyone</em> heads for the same place:
+  it's computed once, and each step afterwards only looks at the squares around you, with no path to store. That
+  matters here, because the browser predicts your walk-off with the same code the server runs, and a stateless rule
+  is easy for both to agree on.
+</p>
+
+<h2>Testing bots</h2>
+<p>
+  <code>npm run test:maps</code> checks that the navigation grid finds a way from one start line to the other on
+  every field, and that an eliminated player can walk off from anywhere. With <code>--bots</code> it starts a real
+  server for each field and lets bots play a whole point, checking they leave the start box and someone wins.
+</p>

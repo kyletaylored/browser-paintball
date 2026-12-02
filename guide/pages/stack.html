@@ -1,0 +1,105 @@
+<h1>The stack</h1>
+<p class="lede">
+  A game engine gives you a lot, and also decides a lot for you. Splat Arena uses a handful of focused libraries
+  instead, so every system is code you can open and read. Here's each piece and the job it does.
+</p>
+
+<h2>In the browser</h2>
+<table>
+  <thead><tr><th>Tool</th><th>Job</th><th>Why this one</th></tr></thead>
+  <tbody>
+    <tr><td><strong>TypeScript</strong></td><td>The language, everywhere: client, server, tools, tests.</td><td>The network messages are typed in one file both sides import, so a change on one side shows up as a compile error on the other.</td></tr>
+    <tr><td><strong>Vite</strong></td><td>Dev server with instant reloads, and the production bundler.</td><td>No config to speak of. It serves TypeScript straight away and hashes file names so browsers can cache them forever.</td></tr>
+    <tr><td><strong>three.js</strong></td><td>3D rendering on WebGL: scene, camera, lights, materials, glTF loading, skinned animation, audio listener.</td><td>The most widely used 3D library on the web, with lots of examples. It's a renderer, not an engine, so the game owns its loop and physics.</td></tr>
+    <tr><td><strong>postprocessing</strong> (pmndrs)</td><td>Full-screen effects after the scene renders: the ink outlines, bloom, vignette, tone mapping, anti-aliasing.</td><td>It merges several effects into one shader pass, which matters on phones.</td></tr>
+    <tr><td><strong>LiveKit client</strong></td><td>Team voice chat.</td><td>Loaded only when there's another human to talk to, so it costs nothing otherwise.</td></tr>
+    <tr><td><strong>Plain DOM</strong></td><td>The HUD, menus and name tags.</td><td>A few hundred lines of HTML and CSS over the canvas. No UI framework to learn or ship.</td></tr>
+  </tbody>
+</table>
+
+<h2>On the server</h2>
+<table>
+  <thead><tr><th>Tool</th><th>Job</th><th>Why this one</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Node.js</strong></td><td>Runs the game server.</td><td>Same language as the client, so it can import <code>shared/</code> directly.</td></tr>
+    <tr><td><strong>ws</strong></td><td>The WebSocket server.</td><td>Small, fast and dependency-free.</td></tr>
+    <tr><td><strong>node-datachannel</strong></td><td>WebRTC data channels from Node, for the messages that go stale in 50 ms.</td><td>Lets the server speak UDP to browsers, which can't open raw UDP sockets. See <a href="netcode.html">Netcode</a>.</td></tr>
+    <tr><td><strong>tsx</strong></td><td>Runs TypeScript directly for the dev server, scripts and tests.</td><td>No separate compile step while developing.</td></tr>
+  </tbody>
+</table>
+
+<h2>Making the art</h2>
+<table>
+  <thead><tr><th>Tool</th><th>Job</th></tr></thead>
+  <tbody>
+    <tr><td><strong>three.js geometry, in Node</strong></td><td>Builds simple models (the marker) from code: boxes, cylinders and lathes merged per material.</td></tr>
+    <tr><td><strong>Blender, headless</strong></td><td>Builds detailed models (bunkers, the player figure, the pump marker) from Python scripts, with no window open.</td></tr>
+    <tr><td><strong>glTF Transform + meshoptimizer</strong></td><td>Welds, de-duplicates and compresses every model. The whole set is about 1 MB.</td></tr>
+    <tr><td><strong>sharp</strong></td><td>Reads concept drawings to colour a generated character's mesh.</td></tr>
+  </tbody>
+</table>
+
+<h2>Shipping it</h2>
+<table>
+  <thead><tr><th>Tool</th><th>Job</th></tr></thead>
+  <tbody>
+    <tr><td><strong>GitHub Actions</strong></td><td>Typechecks, builds, runs every test, builds the container and plays a point against it, on every pull request.</td></tr>
+    <tr><td><strong>Docker</strong></td><td>One small image that serves the website and runs the game server on the same port.</td></tr>
+    <tr><td><strong>Fly.io</strong></td><td>Hosts that image. Every merge to <code>main</code> deploys once CI passes.</td></tr>
+    <tr><td><strong>LiveKit server</strong> (optional)</td><td>A media server that forwards voice between teammates.</td></tr>
+  </tbody>
+</table>
+
+<h2>What's deliberately missing</h2>
+<ul>
+  <li>
+    <strong>No game engine.</strong> Unity, Godot and friends can export to the web, but the download is large and
+    the interesting parts are hidden. Here the loop, physics and netcode are a few thousand lines you can step
+    through in the browser's debugger.
+  </li>
+  <li>
+    <strong>No physics library.</strong> A paintball field is boxes, cylinders and a few other shapes, and the player
+    is a capsule. Hand-written collision is shorter than wiring up a library, and, more importantly, it's
+    <em>deterministic</em>: the browser and the server get the same answer to the last bit. More in
+    <a href="physics.html">Physics without an engine</a>.
+  </li>
+  <li>
+    <strong>No UI framework.</strong> The game re-renders 60+ times a second in a canvas; the HTML on top changes
+    rarely. Updating a few elements by hand is simpler than a virtual DOM.
+  </li>
+  <li>
+    <strong>No downloaded art.</strong> Every model and sound is made by the project, from code or from build
+    scripts. That keeps the repo small and avoids licence questions entirely.
+  </li>
+</ul>
+
+<div class="note why">
+  <span class="tag">A rule of thumb</span>
+  <p>
+    Add a library when it does something hard that isn't the point of your game (WebGL, WebRTC, mesh compression).
+    Write it yourself when it <em>is</em> the point (how paint flies, how a bot thinks), because that's where you'll
+    want to tune every number.
+  </p>
+</div>
+
+<h2>The layout that makes it work</h2>
+<p>
+  The one structural rule: <code>shared/</code> may not touch the DOM or Node. No <code>window</code>, no
+  <code>document</code>, no <code>fs</code>, no three.js. Just numbers in, numbers out. That's what lets the same
+  movement function run in a 240 Hz browser tab, on the server, inside a bot, and in a test with no screen at all.
+</p>
+<pre data-lang="ts" data-file="shared/sim.ts">
+// Game rules and physics that must agree on both sides: player movement, paintball flight,
+// and collision against the field. No three.js in here, just numbers, so the Node server can run it too.
+
+export const GRAVITY = 9.81;
+/** 280 ft/s, a typical field limit (the average: each shot is a little faster or slower) */
+export const BALL_SPEED = 280 * 0.3048;
+export const BALL_DRAG = 0.35;
+export const PLAYER_RADIUS = 0.32;
+export const STAND_HEIGHT = 1.8;
+export const WALK_SPEED = 5.2;
+export const SPRINT_SPEED = 7.6;
+/** the fixed step: movement and paintballs both advance in exactly this much time */
+export const INPUT_DT = 1 / 120;
+</pre>
